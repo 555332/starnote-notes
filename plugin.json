@@ -1,0 +1,13 @@
+{
+  "name": "starnote-notes",
+  "displayName": "StarNote Notes Studio",
+  "version": "4.5.0",
+  "description": "Convert multi-file course PDF/PPT/PPTX decks into Portrait A4 StarNote study PDFs and interactive offline quiz web apps. Ships both v4.5 (backward-compatible) and v5.0 (next-gen PPTX/KaTeX/SVG) editions for side-by-side A/B evaluation.",
+  "logo": "assets/logo.svg",
+  "author": "wenle",
+  "suggestedPrompts": [
+    "把当前文件夹里的课程 PPT/PDF 整理成 StarNote A4 复习笔记和离线刷题网页",
+    "用 v4.5 和 v5.0 双版本同时编译这份课件，方便我对比 PDF 和网页效果",
+    "校验 chapters/ 下的笔记 JSON 并重新编译带三级书签的 A4 PDF"
+  ]
+}

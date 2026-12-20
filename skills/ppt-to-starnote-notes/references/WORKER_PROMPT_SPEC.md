@@ -1,0 +1,65 @@
+# 分片写手规范 (Worker Prompt Spec)
+
+仅处理分配的 **1 个分片**（`shards/<shard_id>.txt` + `review_sheets/<shard_id>_sheet_*.jpg`），输出 `<meta_dir>/chapters/<shard_id>.json`。**严禁**读其他分片、`raw_slides/*.json` 或无关审阅图。
+
+## 1. 覆盖与拆分
+- **100% 覆盖**：非考纲 PPT 内容、推导、命令、`Q:` 题与例题全量讲透；`exam_level` 设 `"core"`/`"exam"`/`""`（非考纲留空照常讲清），大纲点名题设 `syllabus_named: true`。
+- **细粒度与原 PPT 真实页码**：核心 PDF 拆 **2–5 KP**，禁揉成粗 KP；`ppt_source`（及习题可选 `ppt_source`）与 `source_slides` **一律填该份原 PPT 内部真实页码**（多文件章写明简称如 `"L4-2 P4–P10"`，**严禁跨文件累加全章页码**，多文件分片勿填顶层 `total_slides`）；章首禁综述（有大纲仅首片填 `syllabus_card`）。
+
+## 2. 最小 JSON 骨架
+```json
+{
+  "chapter_num": 4, "chapter_title": "网络层", "ppt_range": "4-1~4-3",
+  "syllabus_card": {"title": "考纲", "core": [], "exam": [], "named": []},
+  "sections": [{
+    "sec_id": "4.1", "sec_title": "节名", "exam_level": "core",
+    "knowledge_points": [{
+      "kp_id": "4.1.1", "kp_title": "KP名", "ppt_source": "4-1 P3-10",
+      "source_slides": [3, 4], "exam_level": "core",
+      "definition": "导语", "mechanism": ["**要点**：++踩分句++"],
+      "steps_title": "步骤", "steps": [{"title": "1", "desc": "..."}],
+      "formulas": [], "code": {"title": "代码", "code": "...", "notes": ""},
+      "fields": [{"name": "字段", "size_or_type": "4B", "meaning": "..."}],
+      "tables": [{"title": "表", "headers": ["A"], "rows": [["1"]]}],
+      "examples": ["叙述举例"], "pitfalls": ["避坑"],
+      "callouts": [{"style": "exam", "heading": "考法", "content": "..."}],
+      "original_images": [{"file": "assets/ch04/x.png", "caption": "注", "source": "P5", "after": "fields"}],
+      "aux_figures": [], "exercises": [], "exercise_refs": []
+    }],
+    "exercises": [], "exercise_refs": []
+  }],
+  "exercise_refs": [], "mock_exercises": [], "exercises": [],
+  "terms": [], "formulas": [], "comparisons": [], "uncertainties": []
+}
+```
+注：`chapter_title` 仅填纯标题（禁带`"第X章"`前缀）；`terms`/`formulas`/`comparisons`/`uncertainties` 默认 `[]`；`kp.code` 必须为**单个 `dict` 或 `str`**（严禁写成 `list`）；开启每节/每章模拟题时，每小节在 `sec.exercises` 配 2–3 道多题型模拟题，每章末在 `mock_exercises` 汇集原题与全题型模拟题并可设 `exercises_title` 写明原题/模拟题数量（纯讲义模式下 `mock_exercises` 置 `[]`）。
+
+## 3. 大白话傻瓜式讲解、认知闭环与高亮
+- **大白话讲解（默认风格）**：告别学术黑话，每个新概念先用 1 句生活类比说清“像什么、解决什么痛点”，再自然挂上标准考试术语；理论与实验/代码融合，核心代码拆段加逐行大白话中文注释，并点出“漏写/写错会报啥错”（辅助性重复样板如大量 getter/setter 用简明文字说明结构即可，禁写`略。`）。
+- **顺序**：`definition` → `mechanism` → `steps`（仅严格流程）→ `formulas`/`code`/`fields`/`tables` → `examples` → `pitfalls` → `callouts`（`exam`/`tip`/`warn`/`note`，**勿与 `pitfalls` 重复**）→ `exercises`/`exercise_refs`。
+- **高亮**（参考 `!UL:`/`!RED:`/`!BOLD:`）：`++下划线++` 为主力；`**加粗**` 同词 `<= 10` 次/章（模拟题解析中尤其避免同词反复加粗）；`==标红==` `<= 1.2` 处/千字且少于下划线（解析区建议不加标红）。
+- **禁令**：禁 `###`/```` ``` ````/`|---|`/反引号（仅 `kp.code` 允许）及 `见PPT`/`同上`/`略。`；编程课正文中出现 `==` 比较符时**两侧必须留空格**（如 `u == null`、`count == 2`），防止触发 `==标红==` 语法。
+
+## 4. 习题（原题 vs 模拟题 + 考点快跳）与配图
+- **身份必标（原题/模拟题绝不混淆）**：所有习题在 `type`/`number` 醒目标注 **`【原题·PPT】`/`【原题·题库】`/`【原题·老师问答】`** 或 **`【模拟题·加强理解】`/`【模拟题·章末巩固】`/`【模拟题·全真模拟卷】`**；纯文字题 `figures: []`。
+- **三层配题与考点快跳**：
+  1. **PPT 原题就地**：入 `kp.exercises`（禁搬章末），多文件章填 `ppt_source`；原解填 `ppt_explanation`，无解补 `explanation` + `ai_supplemented: true`。
+  2. **每小节即时巩固（`sec.exercises`）**：默认每小节配 **2–3 道**不同题型的 `【模拟题·加强理解】`（覆盖单选/多选/问答/填空等），`ppt_source` 写精确 **`"考点定位 X.X.X（见本节上方）"`**。
+  3. **每章综合题库（`chapter.mock_exercises`）**：汇集本章课程题库原题、老师问答题原题及补齐课程全部考试题型的 `【模拟题·章末巩固】`/`【模拟题·押题】`，**每题必填 `related_kp`**（如 `"4.3.3"` 或 `["3.3.1", "3.3.2"]`），自动生成 PDF/网页双向一键快跳（`关联 X.X.X` ↔ `对应模拟练习`）。
+- **保姆级解析铁律**：每道题 `explanation` 按 `\n` 分段写清 `【大白话秒懂】` + `【逐项排雷（A/B/C/D 全拆）/ 逐空上下文推导 / 分步采分点】` + `【考场秒记】`；含代码题须像电脑一样按步骤慢动作演一遍执行结果。
+- **教材题（`exercise_refs`）**：仅记题号/出处/大纲提示，**禁编造题干答案**。
+- **配图**：结合 `!FIG: (WxH)` 与审阅图筛选，纯文字页不截图；正文全宽，图居中放块下方，优先 `after` 锚定完整块（`"definition"`/`"mechanism"`/`"steps"`/`"fields"`/`"tables:0"`），长要点各配图再用 `"mechanism:0"`；仅难懂且无原图时绘 `aux_figures`（`caption` 须含 `"非原图"`）。
+
+## 5. 自检与精简回执
+```bash
+python "<SKILL_DIR>/scripts/schema_validator.py" --workspace . --no-state "<json_path>"
+```
+通过后**仅回传以下 5–6 行**（禁贴 JSON）：
+```text
+SHARD: <shard_id> -> <json_path>
+COVERAGE: <files_count> PDFs, <pages> pages, <kp_count> KPs
+ASSETS: <orig_fig_count> original_images, <aux_fig_count> aux_figures, <ex_count> exercises
+VALIDATOR: PASS (<warn_count> warnings)
+ISSUES: none | <brief uncertainties/notes>
+SYLLABUS_REFS: 1=<kp/sec>; ...  # 可选，有大纲时填
+```

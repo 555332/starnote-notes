@@ -1,4 +1,4 @@
-# PPT-to-StarNote 数据与配置规范（v4 · 按需参考）
+# PPT-to-StarNote 数据与配置规范（v4.5 · 按需参考）
 
 > 分片写手核心写作规则、三层高亮语法与习题/配图铁律见 [WORKER_PROMPT_SPEC.md](WORKER_PROMPT_SPEC.md)（本文件提供完整字段契约、`course_config.json` 与 `appendix.syllabus_outline` 参考，供全书配置及主会话核对使用）。
 
@@ -6,9 +6,10 @@
 
 ## 一、正文文本通用规则速览
 
-- **受控行内强调**：`++下划线++`（主力踩分句，避开 `C++`/`g++`/`i++`/`++i`）｜`**加粗**`（适度术语点缀，同章同词 `<= 10` 次）｜`==标红==`（极简结论/陷阱，`<= 1.2` 处/千字且少于下划线，避开 `a == b`）；亦兼容 `<strong>`、`<span class="hl-underline">`、`<span class="hl-red">`、`<sub>`、`<sup>`。
-- **结构化列表**：文本字段均支持 `str` 或 `list[str]`；连续 `- ` / `• ` / `* ` 自动转无序列表，连续 `1. ` / `1、` 转有序列表，连续 `(1)` / `（1）` / `①` 转子编号列表。
-- **禁令**：禁 `###` / ```` ``` ```` / `|---|` / 行内反引号 `` `...` ``（`kp.code` 除外）；禁 `见PPT` / `同上` / `……略` / `略。` 及 `【图表 / 图示文字化】` 等套话。
+- **受控行内强调**：`++下划线++`（主力踩分句，自动保护 `C++`/`g++`/`i++`/`++i`/`++obj.val`/`ptr->cnt++`/`++i++`）｜`**加粗**`（适度术语点缀，同章同词 `<= 10` 次，自动保护 `2**3`/`x**n`）｜`==标红==`（极简结论/陷阱，`<= 1.2` 处/千字且少于下划线，自动保护 `a==b`/`a == b`）；亦兼容白名单标签 `<strong>`、`<span class="hl-underline">`、`<span class="hl-red">`、`<sub>`、`<sup>`、`<code>`（非标签尖括号如 `x < 10 且 y > 5`、`vector<int>` 原样保留）。
+- **结构化列表**：文本字段均支持 `str` 或 `list[str]`；连续 `- ` / `• ` / `* ` 自动转无序列表，连续 `1. ` / `1、`（顿号后可不加空格）自动转有序列表，连续 `(1)` / `（1）` / `（一）` / `①`–`⑳` / `一、` 自动转子编号列表。
+- **禁令**：禁 `###` / ```` ``` ```` / `|---|` / 行内反引号 `` `...` ``（`kp.code` 除外，且允许 `# include` 预处理指令）；禁 `见PPT` / `同上` / `……略` / `略。`（含 `kp.code` 内的 `// 略。`/`// 见PPT` 偷懒注释；`战略。/方略。/缩略。` 及 `uncertainties`/`exercise_refs` 备注不误报）及 `【图表 / 图示文字化】` 等套话。
+- **图片路径安全**：所有 `file` 必须为工作区相对路径，严禁绝对路径或 `..` 路径穿越。
 
 ---
 
@@ -82,7 +83,8 @@
 | `id` / `number` / `type` | `str` | 推荐 | 唯一锚点（如 `"ex-ch04-01"`）、展示题号、题型（**必标原题/模拟题身份**，如 `"【原题·题库】单选题"`、`"【模拟题·加强理解】多选题"`） |
 | `syllabus_named` | `bool` | 可选 | 大纲点名 PPT 原题置 `true`（渲染 `★ 大纲点名`） |
 | `ppt_source` / `source_slides` | `str` / `list[int]` | 可选 | 原 PPT 来源与真实页码（如 `"L4-2 P6"` 与 `[6]`），或模拟题的精确考点定位（如 `"考点定位 4.3.3（见本节上方）"` / `"考点定位 第6章 6.3.2"`） |
-| `related_kp` | `str \| list[str]` | 章末题必填 | `chapter.mock_exercises` 中每题填 `kp_id` 自动生成 PDF/网页双向快跳（`关联 X.X.X` ↔ `对应模拟练习`） |
+| `related_kp` | `str \| list[str]` | 章末题必填 | `chapter.mock_exercises` 中每题填 `kp_id`（支持跨章引用，如书末全真模拟卷关联前章考点）自动生成 PDF/网页双向快跳（`关联 X.X.X` ↔ `对应模拟练习`） |
+| `exam_level` | `str` | 可选 | `""` / `"core"` / `"exam"` |
 | `stem` / `answer` | `str` | **是** | 题干与参考答案（`ref_only: true` 时免填，改填 `title`/`number`） |
 | `options` | `list[str]` | 可选 | 选择题选项；非选择题省略或 `[]` |
 | `figures` | `list[dict]` | 可选 | `{"file", "caption"}`；**纯文字题强制 `[]`** |
@@ -147,7 +149,7 @@
   }
 }
 ```
-- `appendix.syllabus_outline`：每条 `targets[].ref` 支持 `sec_id` 或 `kp_id`，`doc_compiler.py` 两阶段自动替换为精确页码 `P.xx` 并生成 PDF 内跳与网页平滑锚点。
+- `appendix.syllabus_outline`：每条 `targets[].ref` 支持 `sec_id` 或 `kp_id`，`schema_validator.py --all` 会自动校验目标引用有效性，`doc_compiler.py` 两阶段自动替换为精确页码 `P.xx` 并生成 PDF 内跳与网页平滑锚点。
 - `appendix.comparisons` / `commands` / `terms` 触发条件：**课程《复习大纲》带附录专题（横向归纳比较、主要命令、网络术语等）时必填**，必须完整展开写入对应字段（`comparisons`: `[{"title", "headers", "rows"}]`；`commands`: `[{"category", "command", "usage"}]` 或 `{"headers", "rows"}`；`terms`: `[{"term", "full_name", "meaning"}]`），严禁压缩进 `syllabus_outline` 末尾几行简略索引或留空；**仅当大纲本身无附录专题时才留空 `[]`**。
 - `appendix.checklist` 默认留空 `[]`（仅用户明确要考前打卡表时填写）。
 - 主 PDF 与网页版默认不生成脚本机械拼凑的冗余「全书精华汇总」，需要时传 `--with-global-summary`（注意：此开关与大纲自带的 `appendix` 专题相互独立）。

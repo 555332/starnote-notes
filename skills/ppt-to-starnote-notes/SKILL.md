@@ -7,18 +7,18 @@ description: >-
   Use when organizing course slides, PPTs, or lecture PDFs into structured study notes or review docs.
 ---
 
-# PPT-to-StarNote 课程笔记编排器（v4 · PDF 优先 · 分片隔离）
+# PPT-to-StarNote 课程笔记编排器（v4.5 · PDF 优先 · 分片隔离）
 
 将多份 PDF/PPT 课件整理为**森绿学术讲义风格、重点克制高亮、体积极轻的 StarNote 主打 PDF**（Portrait A4 `16mm 14mm`），按需附单文件离线刷题网页版（`--web`）、速查小册子（`--cheatsheet`）、按章拆分（`--split-chapters`）或 Word（`--with-docx`）。
 
 ## 脚本与分层参考索引
 
 `<SKILL_DIR>` 为本 `SKILL.md` 所在目录：
-- `scripts/prep_slides.py` — 课件扫描（`--index-only`）、PyMuPDF 文本/强调线索抽取、重复母版过滤、局部图裁切（`--assets-mode curated`）、**紧凑分片文本（`shards/`）**、**自适应 3×3 JPEG 审阅拼图**及旧 JSON 脱 Base64（`--strip-legacy-dir`/`--strip-only`）
-- `scripts/schema_validator.py` — JSON 结构、配图、页码溯源、习题讲解、强调密度与禁用词校验（并发单分片支持 `--no-state`）
-- `scripts/doc_compiler.py` — **PDF-First 主编译器**（Edge/Chrome Headless 打印 A4 PDF + PyMuPDF 写入 2/3 级 `/Outlines` 与两阶段大纲页码 `[[PG:...]]`，支持 `--web` / `--external-assets` / `--outline-depth auto|2|3` / `--with-global-summary` / `--cheatsheet` / `--split-chapters` / `--only-chapter` / `--with-docx` / `--pdf-img-max-w` / `--pdf-img-quality` / `--verify`）
-- `scripts/web_exporter.py` — 统一 HTML/CSS 排版核心（驱动 PDF 打印与离线刷题网页）
-- `scripts/plot_style.py` — 自绘 `aux_figures` 统一样式、防重叠组件与 `make_check_sheet()`
+- `scripts/prep_slides.py` — 课件扫描（`--index-only`）、`.ppt`/`.pptx` 自动转 PDF（`--auto-convert-ppt`，PowerPoint/WPS COM → LibreOffice 回退）、PyMuPDF 文本/强调线索抽取（支持旋转页、1.0–1.25× 行距下划线与高分宽屏）、受控重复母版过滤、局部图裁切（`--assets-mode curated`）、**单 PDF 超页自动按页段拆片与紧凑分片文本（`shards/`）**、**自适应 3×3 JPEG 审阅拼图**及旧 JSON 脱 Base64（`--strip-legacy-dir`/`--strip-only`）
+- `scripts/schema_validator.py` — JSON 结构、配图安全路径、页码溯源、习题身份标签/解析、强调密度与禁用词校验（含代码块偷懒注释检查；`--all` 自动连带校验 `course_config.json` 与 `syllabus_outline` 目标引用；并发单分片支持 `--no-state`）
+- `scripts/doc_compiler.py` — **PDF-First 主编译器**（Edge/Chrome Headless 打印 A4 PDF + PyMuPDF 写入 2/3 级 `/Outlines`（L1 展开、L2 折叠、X=0 精确定位）与两阶段大纲页码 `[[PG:...]]`，支持 `--web` / `--external-assets` / `--outline-depth auto|2|3` / `--with-global-summary` / `--cheatsheet` / `--split-chapters` / `--only-chapter` / `--with-docx` / `--pdf-img-max-w` / `--pdf-img-quality` / `--verify`）
+- `scripts/web_exporter.py` — 统一 HTML/CSS 排版核心（单次模板替换、全局唯一 CSS-safe DOM ID 分配、跨章考点互跳与独立 `--verify` 校验）
+- `scripts/plot_style.py` — 自绘 `aux_figures` 统一样式（东亚宽 CJK 精准换行、溢出告警、圆角裁切标题栏、法向量曲线箭头标注）与 `make_check_sheet()`（共享内部模块位于 `scripts/_core/`）
 - **分层按需参考**：
   - [WORKER_PROMPT_SPEC.md](references/WORKER_PROMPT_SPEC.md) — **分片子智能体唯一必读**（写作铁律、最小 JSON 骨架、高亮/习题/配图规范与精简回执）
   - [DATA_SCHEMA_SPEC.md](references/DATA_SCHEMA_SPEC.md) — **按需读取**：完整字段表、`course_config.json` 与 `appendix.syllabus_outline`
@@ -46,14 +46,14 @@ description: >-
 ## 上下文精简五阶段工作流
 
 ### 阶段 0：快速扫描与对齐
-1. 运行 `python "<SKILL_DIR>/scripts/prep_slides.py" --workspace . --index-only`（仅有 `.ppt`/`.pptx` 时提示先导出 PDF）。
+1. 运行 `python "<SKILL_DIR>/scripts/prep_slides.py" --workspace . --index-only`（仅有 `.ppt`/`.pptx` 时可加 `--auto-convert-ppt` 自动调用本机 PowerPoint/WPS/LibreOffice 转为 PDF 后入库）。
 2. 汇报章节数、PDF 份数与总页数，确认：① 是否有《复习大纲》、课程题型配分或历年原题/实验代码；② 讲解与配题档位（默认**大白话傻瓜式讲解 + 每小节 2–3 道巩固模拟题 + 每章全题型模拟题（标明原题/模拟题并带考点快跳）**，可选加期末全真模拟卷，或切为纯讲义无模拟题）；③ 输出形态（PDF 必选 + 可选 `--web`/`--cheatsheet`/`--split-chapters`（导入 NotebookLM 推荐）/ `--with-docx`）。
 
 ### 阶段 1：预处理、紧凑分片与审阅拼图
 ```bash
-python "<SKILL_DIR>/scripts/prep_slides.py" --workspace . [--chapters 1-4] [--assets-mode curated]
+python "<SKILL_DIR>/scripts/prep_slides.py" --workspace . [--chapters 1-4] [--assets-mode curated] [--auto-convert-ppt]
 ```
-生成 `assets/chXX/*_figN.png`、`.tmp/notes_build/shards/manifest.json`、紧凑文本 `shards/chXXa.txt`（折叠动画展开页、去重 `!RED:`/`!UL:`/`!BOLD:`/`!FIG:`）及自适应 3×3 JPEG 审阅图 `review_sheets/chXXa_sheet_NN.jpg`；增量重跑传 `--chapters` 保留已验收章，旧 JSON 瘦身可加 `--strip-legacy-dir <dir> [--strip-only]`。
+生成 `assets/chXX/*_figN.png`、`.tmp/notes_build/shards/manifest.json`、紧凑文本 `shards/chXXa.txt`（按图哈希/xref 智能折叠动画展开页并保留分隔页与颜色线索、去重 `!RED:`/`!UL:`/`!BOLD:`/`!FIG:`；单份超大 PDF 超过 `--shard-max-pages` 时自动按页段拆片）及自适应 3×3 JPEG 审阅图 `review_sheets/chXXa_sheet_NN.jpg`；增量重跑传 `--chapters` 保留已验收章，输入文件或参数变化自动失效缓存，`--force` 自动清理旧分片残留；旧 JSON 瘦身可加 `--strip-legacy-dir <dir> [--strip-only]`。
 
 ### 阶段 2：子智能体分片隔离整理（并发 ≤ 2）
 - **单分片且 ≤ 30 页**：可由主会话直接内联写 `.tmp/notes_build/chapters/<shard_id>.json`。

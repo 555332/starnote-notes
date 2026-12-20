@@ -1,47 +1,82 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Course-agnostic StarNote Portrait A4 .pdf (with mandatory 3-level native /Outlines),
+Course-agnostic StarNote Portrait A4 .pdf (with native 2/3-level /Outlines),
 offline interactive WebP HTML (--web), and optional on-demand Word .docx (--with-docx)
-compiler for ppt-to-starnote-notes (v2).
+compiler for ppt-to-starnote-notes (v4.5).
 
-Features:
-- Automatically merges split shards (e.g. ch04a.json + ch04b.json) by chapter_num.
-- Default compact StarNote PDF layout:
-  * Always embeds native 3-level PDF /Outlines bookmark tree (Chapter -> Section -> KP,
-    with ★ prefix on exam_level=='core' items).
-  * No printed TOC page by default (opt-in via --with-print-toc).
-  * No bloated cover explanation box, no chapter coverage tables or six-dim index by
-    default (opt-in via --with-audit-tables).
-  * Automatic 2-column side-by-side image_pair layout for consecutive normal original
-    slides (skips directory/cover slides, 1-line compact captions; aux & ultra-wide
-    figures occupy full width) to eliminate half-page white holes.
-  * Full syllabus-fusion support: chapter syllabus_card, section/KP exam_level &
-    named_exercises badges, and course_config.json appendix.
-- Optional --web exporting standalone single-file offline WebP HTML reader via web_exporter.py (pass --external-assets for external asset folder).
-- Optional --with-docx generating Portrait A4 .docx + '待确认与遗漏清单.docx' (--no-docx
-  retained for CLI backward compatibility).
-- Optional --cheatsheet, --split-chapters, --only-chapter <N>, and --verify.
+Modularized over `scripts/_core/` while preserving 100% of v4 CLI flags and public helpers:
+- PyMuPDF outline collapse reconciled with Qt (L1 open, L2 collapsed, X=0 destination).
+- Measured right-aligned page numbers & cross-platform CJK font fallback.
+- Surfaces font-subsetting errors to stderr instead of silently swallowing exceptions.
+- Filters non-chapter metadata JSONs during chapter discovery & merge.
+- Atomic `build_state.json` updates & single-pass HTML template substitution.
 """
 
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
 import os
-import re
-import shutil
-import subprocess
 import sys
-import xml.etree.ElementTree as ET
-import zipfile
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from xml.sax.saxutils import escape as xml_escape
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _core.docx_export import (  # noqa: E402,F401
+    _docx_footer_xml,
+    _docx_styles_xml,
+    _format_exam_suffix,
+    verify_docx_file,
+    write_docx_notes,
+    write_uncertainties_docx,
+)
+from _core.imaging import find_cjk_font_path, load_pil_font  # noqa: E402
+from _core.pdf_outline import (  # noqa: E402,F401
+    BROWSER_CANDIDATES,
+    PAGE_H_PT,
+    PAGE_W_PT,
+    OutlineNode,
+    TocLinkRect,
+    _add_running_headers_and_footers_fitz,
+    _pdf_utf16_hex,
+    _resolve_outline_destinations_fitz,
+    _scan_toc_tokens_fitz,
+    find_headless_browser,
+    inject_pdf_outlines_and_links,
+    render_html_to_pdf_via_browser,
+)
+from _core.rich_text import (  # noqa: E402,F401
+    _clean_chapter_title,
+    _protect_code_plus_tokens,
+    _restore_code_plus_tokens,
+    format_chapter_heading,
+    strip_rich_markup,
+)
+from _core.schema_spec import (  # noqa: E402,F401
+    DEFAULT_SIX_DIM_INDEX,
+    DIR_SLIDE_EXACT,
+    DIR_SLIDE_PAT,
+    FORBIDDEN_PATTERNS as FORBIDDEN_TEXT_PATTERNS,
+    NON_CHAPTER_JSON_NAMES,
+    compact_orig_caption,
+    is_dir_or_cover_slide,
+)
+from _core.state_io import (  # noqa: E402,F401
+    natural_sort_key,
+    now_iso,
+    rel_to_workspace,
+    safe_filename,
+    safe_workspace_relpath,
+    setup_win32_utf8_stdio,
+    update_build_state_section,
+)
+from _core.web_template import substitute_template  # noqa: E402
 
 try:
     import pymupdf as fitz  # type: ignore
@@ -80,257 +115,14 @@ except Exception as _qt_exc:  # pragma: no cover - optional when using HTML+PyMu
     QPageLayout = QPageSize = QPainter = QPdfWriter = QPen = Any  # type: ignore
     QPdfBookmarkModel = QPdfDocument = QApplication = Any  # type: ignore
 
-if sys.platform == "win32":
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
-BROWSER_CANDIDATES = [
-    Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-    Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-]
-
-DEFAULT_SIX_DIM_INDEX: List[Dict[str, Any]] = [
-    {"label": "一、核心概念与定义", "keywords": ["概念", "定义", "特征", "模型", "体系", "基本"]},
-    {"label": "二、关键原理与机制", "keywords": ["原理", "机制", "过程", "流程", "算法", "控制", "调度", "协议"]},
-    {"label": "三、公式与定量计算", "keywords": ["公式", "计算", "效率", "速率", "概率", "时延", "吞吐", "开销"]},
-    {"label": "四、重要对比与辨析", "keywords": ["对比", "区别", "比较", "异同", "优缺点", "适用"]},
-    {"label": "五、典型例题与案例", "keywords": ["例题", "案例", "实例", "推导", "演示"]},
-    {"label": "六、易错点与高频考点", "keywords": ["易错", "陷阱", "注意", "混淆", "考点", "高频"]},
-]
-
-FORBIDDEN_TEXT_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
-    ("Markdown标题", re.compile(r"(?:^|\n)\s*#{1,6}\s+")),
-    ("Markdown代码围栏", re.compile(r"```")),
-    ("Markdown表格线", re.compile(r"\|\s*:?-{2,}:?\s*\|")),
-    ("Markdown反引号", re.compile(r"`[^`\n]+`")),
-    ("偷懒词(见PPT)", re.compile(r"(?:详见|见)\s*(?:原)?(?:PPT|课件|幻灯片)")),
-    ("偷懒词(同上)", re.compile(r"(?:^|[，。；：\s])同上(?:$|[，。；：\s])")),
-    ("偷懒词(略。)", re.compile(r"(?<![策省忽简粗大概])略[。．.]")),
-]
-
-_RE_STRIP_HL_RED = re.compile(r"(?<!=)==(?!\s)((?:(?!==)[^\n])+?)(?<!\s)==(?!=)")
-_RE_STRIP_HL_UL = re.compile(r"(?<!\+)\+\+(?!\s|\+)((?:(?!\+\+)[^\n])+?)(?<!\s)\+\+(?!\+)")
-_RE_STRIP_BOLD = re.compile(r"(?<!\*)\*\*(?!\s)((?:(?!\*\*)[^\n])+?)(?<!\s)\*\*(?!\*)")
-_RE_STRIP_TAGS = re.compile(r"<[^>]+>")
-
-_RE_CODE_LANG_PLUS = re.compile(
-    r"(?<![A-Za-z0-9_])(?:dev-c|vc|clang|notepad|c|g)\+\+(?!\+)",
-    re.IGNORECASE,
-)
-_RE_PLUS_PAIR = re.compile(r"(?<!\+)\+\+(?!\+)")
-_RE_POSTFIX_IDENT = re.compile(r"(?<![A-Za-z0-9_+])([A-Za-z_][A-Za-z0-9_]*)$")
-_RE_POSTFIX_AFTER = re.compile(r"^(?:\s|$|[，。、；：！？,.;:!?）)\]》」<*]|&quot;|&#x27;|&lt;|&gt;)")
-_RE_PREFIX_AFTER = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\s|$|[，。、；：！？,.;:!?）)\]》」<*]|&quot;|&#x27;|&lt;|&gt;)")
-_RE_UPPER_ACRONYM = re.compile(r"[A-Z]{2,}")
-_RE_INC_PAIR_SEP = re.compile(r"^\s*(?:与|和|及|跟|或|vs\.?|/|、|,|，|\s)\s*$", re.IGNORECASE)
-
-
-def _is_plausible_inc_var(ident: str) -> bool:
-    return bool(ident) and not _RE_UPPER_ACRONYM.search(ident)
-
-
-def _protect_code_plus_tokens(s: str) -> Tuple[str, List[str]]:
-    tokens: List[str] = []
-
-    def _stash(val: str) -> str:
-        idx = len(tokens)
-        tokens.append(val)
-        return f"\uE000P{idx}\uE001"
-
-    def _sub_lang_plus(m: re.Match[str]) -> str:
-        start, end = m.start(), m.end()
-        if start >= 2 and s[start - 2 : start] == "++" and (start == 2 or s[start - 3] != "+"):
-            nl = s.find("\n", end)
-            rest_line = s[end : (nl if nl != -1 else len(s))]
-            if re.match(r"^[，。、；：！？,.;:!?）)\]》」]\s*\+\+\S", rest_line):
-                return m.group(0)
-            if not re.match(r"^(?!\s*\+\+)(?:(?!\+\+)[^\n])*?(?<!\s)\+\+(?!\+)", rest_line):
-                return m.group(0)
-        return _stash(m.group(0))
-
-    s = _RE_CODE_LANG_PLUS.sub(_sub_lang_plus, s)
-
-    out_lines: List[str] = []
-    for line in s.split("\n"):
-        if "++" not in line:
-            out_lines.append(line)
-            continue
-        matches = list(_RE_PLUS_PAIR.finditer(line))
-        if not matches:
-            out_lines.append(line)
-            continue
-
-        def _postfix_ident(pos: int, end: int) -> Optional[str]:
-            if not _RE_POSTFIX_AFTER.match(line[end:]):
-                return None
-            m_id = _RE_POSTFIX_IDENT.search(line[:pos])
-            if not m_id:
-                return None
-            ident = m_id.group(1)
-            return ident if _is_plausible_inc_var(ident) else None
-
-        def _has_unambiguous_close(after_idx: int, pre_end_in_line: int) -> bool:
-            for k in range(after_idx + 1, len(matches)):
-                mp, me = matches[k].start(), matches[k].end()
-                if mp > 0 and not line[mp - 1].isspace():
-                    post_id = _postfix_ident(mp, me)
-                    if not post_id:
-                        return True
-                    mid = line[pre_end_in_line : mp - len(post_id)]
-                    if not _RE_INC_PAIR_SEP.match(mid):
-                        return True
-            return False
-
-        def _has_any_close(after_idx: int) -> bool:
-            for k in range(after_idx + 1, len(matches)):
-                mp = matches[k].start()
-                if mp > 0 and not line[mp - 1].isspace():
-                    return True
-            return False
-
-        buf: List[str] = []
-        last = 0
-        in_ul = False
-        for idx_m, m in enumerate(matches):
-            pos, end = m.start(), m.end()
-            before = line[:pos]
-            after = line[end:]
-            if in_ul:
-                if pos > 0 and not line[pos - 1].isspace():
-                    in_ul = False
-                continue
-            if _postfix_ident(pos, end):
-                buf.append(line[last:pos])
-                buf.append(_stash("++"))
-                last = end
-                continue
-            is_pre_ctx = (pos == 0) or not (before[-1].isalnum() or before[-1] in "_+")
-            m_pre = _RE_PREFIX_AFTER.match(after) if is_pre_ctx else None
-            if m_pre and _is_plausible_inc_var(m_pre.group(1)) and not _has_unambiguous_close(idx_m, end + len(m_pre.group(1))):
-                buf.append(line[last:pos])
-                buf.append(_stash("++"))
-                last = end
-                continue
-            if after and not after[0].isspace() and _has_any_close(idx_m):
-                in_ul = True
-        buf.append(line[last:])
-        out_lines.append("".join(buf))
-    return "\n".join(out_lines), tokens
-
-
-def _restore_code_plus_tokens(s: str, tokens: List[str]) -> str:
-    for idx, tok in enumerate(tokens):
-        s = s.replace(f"\uE000P{idx}\uE001", tok)
-    return s
-
-
-def strip_rich_markup(text: Any) -> str:
-    s = str(text if text is not None else "")
-    s = _RE_STRIP_TAGS.sub("", s)
-    s, plus_tokens = _protect_code_plus_tokens(s)
-    for _ in range(3):
-        ns = _RE_STRIP_HL_RED.sub(r"\1", s)
-        ns = _RE_STRIP_HL_UL.sub(r"\1", ns)
-        ns = _RE_STRIP_BOLD.sub(r"\1", ns)
-        if ns == s:
-            break
-        s = ns
-    s = _restore_code_plus_tokens(s, plus_tokens)
-    return s.strip()
-
-
-_RE_CHAPTER_PREFIX = re.compile(
-    r"^\s*(?:第\s*[0-9一二三四五六七八九十百零两]+\s*章|Chapter\s*\d+)\s*[:：\-—·.\s]*",
-    re.IGNORECASE,
-)
-
-
-def _clean_chapter_title(chapter_title: str) -> str:
-    orig_clean = strip_rich_markup(chapter_title)
-    stripped = _RE_CHAPTER_PREFIX.sub("", orig_clean).strip()
-    return stripped or orig_clean
-
-
-def format_chapter_heading(chapter_num: Any, chapter_title: str) -> str:
-    """Format '第X章 标题' while stripping any redundant leading chapter prefix."""
-    return f"第{chapter_num}章 {_clean_chapter_title(chapter_title)}"
-
-
-def find_headless_browser() -> Optional[Path]:
-    for p in BROWSER_CANDIDATES:
-        if p.exists():
-            return p
-    for name in ("chrome", "google-chrome", "msedge", "chromium", "chromium-browser"):
-        found = shutil.which(name)
-        if found:
-            return Path(found)
-    return None
-
-PAGE_W_PT = 595.0
-PAGE_H_PT = 842.0
-
-DIR_SLIDE_PAT = re.compile(
-    r"(?:本章目录|章节目录|课程目录|内容目录|本节目录|PPT目录|课件目录|目录页|封面页|章封面|章节封面|标题页|课程封面|本章知识框架图?$)"
-)
-DIR_SLIDE_EXACT = {"目录", "封面", "提纲", "大纲", "本章提纲", "学习目录", "章节目录", "本章目录"}
-
-
-def is_dir_or_cover_slide(oimg: Dict[str, Any]) -> bool:
-    if bool(oimg.get("is_dir_slide")):
-        return True
-    cap = str(oimg.get("caption", "") or "").strip()
-    if not cap:
-        return False
-    if cap in DIR_SLIDE_EXACT:
-        return True
-    return bool(DIR_SLIDE_PAT.search(cap))
-
-
-def compact_orig_caption(oimg: Dict[str, Any]) -> str:
-    cap = str(oimg.get("caption", "") or "").strip()
-    src = str(oimg.get("source", "") or "").strip()
-    if cap and src and src not in cap:
-        return f"原图：{cap}（{src}）"
-    return f"原图：{cap or src or '课件图示'}"
-
-
-def _format_exam_suffix(exam_level: Any, named_exercises: Any) -> str:
-    lvl = str(exam_level or "").strip().lower()
-    parts: List[str] = []
-    if lvl == "core":
-        parts.append("[★ 大纲核心重点]")
-    elif lvl == "exam":
-        parts.append("[大纲考点]")
-    for ex in (named_exercises or []):
-        s = str(ex).strip()
-        if s:
-            parts.append(f"[{s}]")
-    return (" " + " ".join(parts)) if parts else ""
-
-
-def now_iso() -> str:
-    return dt.datetime.now().isoformat(timespec="seconds")
-
-
-def natural_sort_key(text: str) -> List[Any]:
-    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", text)]
-
-
-def safe_filename(name: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("_")
-    return cleaned[:48] or "chapter"
+setup_win32_utf8_stdio()
 
 
 def init_qt() -> Any:
     if _PYSIDE6_IMPORT_ERR is not None:
         raise RuntimeError(
-            f"当前 Python 环境缺少 PySide6（{_PYSIDE6_IMPORT_ERR}），无法执行 PDF 渲染或 PDF 校验；"
-            "可改用含 PySide6 的解释器（如 D:\\anaconda3\\python.exe），或使用 --no-pdf --web 仅生成网页版。"
+            f"当前 Python 环境缺少 PySide6（{_PYSIDE6_IMPORT_ERR}），无法执行 Qt PDF 渲染；"
+            "请安装 PyMuPDF + Edge/Chrome，或使用 --no-pdf --web 仅生成网页版。"
         )
     app = QApplication.instance()
     if app is None:
@@ -342,20 +134,32 @@ def init_qt() -> Any:
     ):
         if os.path.exists(fp):
             QFontDatabase.addApplicationFont(fp)
+    cjk_fp = find_cjk_font_path(prefer_bold=False)
+    if cjk_fp is not None:
+        QFontDatabase.addApplicationFont(str(cjk_fp))
     return app
 
 
-def load_course_config(workspace: Path, meta_dir: Path, config_arg: str, course_name_arg: str, out_prefix_arg: str) -> Dict[str, Any]:
+def load_course_config(
+    workspace: Path,
+    meta_dir: Path,
+    config_arg: str,
+    course_name_arg: str,
+    out_prefix_arg: str,
+) -> Dict[str, Any]:
     cfg: Dict[str, Any] = {}
-    candidates = []
+    candidates: List[Path] = []
     if config_arg:
-        candidates.append(Path(config_arg))
+        cp = Path(config_arg)
+        candidates.append(cp if cp.is_absolute() else (workspace / cp))
     candidates.extend([workspace / "course_config.json", meta_dir / "course_config.json"])
     for cand in candidates:
         if cand.exists():
             try:
-                cfg = json.loads(cand.read_text(encoding="utf-8"))
-                break
+                loaded = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+                    break
             except Exception as exc:
                 print(f"[WARN] 无法读取配置文件 {cand}: {exc}")
 
@@ -380,16 +184,37 @@ def dedup_list(lst: List[Any]) -> List[Any]:
     return out
 
 
+def _is_chapter_json_doc(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    ch_num = data.get("chapter_num")
+    if not isinstance(ch_num, int) or isinstance(ch_num, bool):
+        return False
+    if not isinstance(data.get("sections"), list):
+        return False
+    return True
+
+
 def load_and_merge_chapters(data_dir: Path, only_chapter: Optional[int] = None) -> List[Dict[str, Any]]:
     if not data_dir.exists():
         raise FileNotFoundError(f"章节 JSON 目录不存在: {data_dir}")
-    files = sorted(data_dir.glob("*.json"), key=lambda p: natural_sort_key(p.name))
+    files = sorted(
+        (p for p in data_dir.glob("*.json") if p.name.lower() not in NON_CHAPTER_JSON_NAMES),
+        key=lambda p: natural_sort_key(p.name),
+    )
     if not files:
         raise FileNotFoundError(f"章节 JSON 目录为空: {data_dir}")
 
     grouped: Dict[int, List[Dict[str, Any]]] = {}
     for fp in files:
-        data = json.loads(fp.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[WARN] 跳过无法解析的 JSON 文件 {fp.name}: {exc}", file=sys.stderr)
+            continue
+        if not _is_chapter_json_doc(data):
+            print(f"[WARN] 跳过非章节元数据 JSON 文件: {fp.name}", file=sys.stderr)
+            continue
         ch_num = int(data["chapter_num"])
         if only_chapter is not None and ch_num != only_chapter:
             continue
@@ -436,7 +261,6 @@ def load_and_merge_chapters(data_dir: Path, only_chapter: Optional[int] = None) 
                 combined.extend(s.get(k, []) or [])
             base[k] = dedup_list(combined)
 
-        # Merge sections cleanly; if two shards continue the same sec_id, merge their knowledge_points
         merged_sections: List[Dict[str, Any]] = []
         sec_index: Dict[str, Dict[str, Any]] = {}
         for s in shards:
@@ -502,6 +326,8 @@ def load_and_merge_chapters(data_dir: Path, only_chapter: Optional[int] = None) 
 
     if only_chapter is not None and not merged_chapters:
         raise ValueError(f"未在 {data_dir} 中找到第 {only_chapter} 章的 JSON 数据。")
+    if not merged_chapters:
+        raise FileNotFoundError(f"目录 {data_dir} 中未找到有效的章节 JSON 文件。")
     return merged_chapters
 
 
@@ -543,7 +369,6 @@ def collect_global_summaries(chapters: Sequence[Dict[str, Any]], cfg: Dict[str, 
                 for p in kp.get("pitfalls", []) or []:
                     pitfalls.append({"chapter": ch_label, "kp": f"{kp['kp_id']} {kp['kp_title']}", "detail": str(p)})
 
-    # Build 6-dimensional exam index
     six_dim: List[Dict[str, Any]] = []
     for dim in cfg["six_dim_index"]:
         label = dim["label"]
@@ -584,1007 +409,7 @@ def collect_global_summaries(chapters: Sequence[Dict[str, Any]], cfg: Dict[str, 
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python OOXML (.docx) Writer
-# ---------------------------------------------------------------------------
-
-def _docx_styles_xml() -> str:
-    return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:docDefaults>
-    <w:rPrDefault>
-      <w:rPr>
-        <w:rFonts w:ascii="Microsoft YaHei" w:eastAsia="Microsoft YaHei" w:hAnsi="Microsoft YaHei" w:cs="Microsoft YaHei"/>
-        <w:sz w:val="21"/><w:szCs w:val="21"/><w:color w:val="1F2937"/>
-      </w:rPr>
-    </w:rPrDefault>
-  </w:docDefaults>
-  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
-    <w:name w:val="Normal"/>
-    <w:pPr><w:spacing w:after="80" w:line="280" w:lineRule="auto"/></w:pPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Title">
-    <w:name w:val="Title"/>
-    <w:basedOn w:val="Normal"/>
-    <w:pPr><w:jc w:val="center"/><w:spacing w:before="240" w:after="160"/></w:pPr>
-    <w:rPr><w:b/><w:sz w:val="48"/><w:szCs w:val="48"/><w:color w:val="14532D"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Heading1">
-    <w:name w:val="heading 1"/>
-    <w:basedOn w:val="Normal"/>
-    <w:pPr><w:keepNext/><w:spacing w:before="220" w:after="120"/><w:outlineLvl w:val="0"/></w:pPr>
-    <w:rPr><w:b/><w:sz w:val="32"/><w:szCs w:val="32"/><w:color w:val="14532D"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Heading2">
-    <w:name w:val="heading 2"/>
-    <w:basedOn w:val="Normal"/>
-    <w:pPr><w:keepNext/><w:spacing w:before="160" w:after="80"/><w:outlineLvl w:val="1"/></w:pPr>
-    <w:rPr><w:b/><w:sz w:val="26"/><w:szCs w:val="26"/><w:color w:val="1E293B"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Heading3">
-    <w:name w:val="heading 3"/>
-    <w:basedOn w:val="Normal"/>
-    <w:pPr><w:keepNext/><w:spacing w:before="120" w:after="60"/><w:outlineLvl w:val="2"/></w:pPr>
-    <w:rPr><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/><w:color w:val="4338CA"/></w:rPr>
-  </w:style>
-</w:styles>"""
-
-
-def _docx_footer_xml(title: str) -> str:
-    return f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:p>
-    <w:pPr><w:jc w:val="center"/></w:pPr>
-    <w:r><w:rPr><w:sz w:val="16"/><w:color w:val="64748B"/></w:rPr><w:t xml:space="preserve">{xml_escape(title)}  |  第 </w:t></w:r>
-    <w:r><w:fldChar w:fldCharType="begin"/></w:r>
-    <w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
-    <w:r><w:fldChar w:fldCharType="separate"/></w:r>
-    <w:r><w:t>1</w:t></w:r>
-    <w:r><w:fldChar w:fldCharType="end"/></w:r>
-    <w:r><w:rPr><w:sz w:val="16"/><w:color w:val="64748B"/></w:rPr><w:t xml:space="preserve"> / </w:t></w:r>
-    <w:r><w:fldChar w:fldCharType="begin"/></w:r>
-    <w:r><w:instrText xml:space="preserve"> NUMPAGES </w:instrText></w:r>
-    <w:r><w:fldChar w:fldCharType="separate"/></w:r>
-    <w:r><w:t>1</w:t></w:r>
-    <w:r><w:fldChar w:fldCharType="end"/></w:r>
-    <w:r><w:rPr><w:sz w:val="16"/><w:color w:val="64748B"/></w:rPr><w:t> 页</w:t></w:r>
-  </w:p>
-</w:ftr>"""
-
-
-def write_docx_notes(
-    out_path: Path,
-    chapters: Sequence[Dict[str, Any]],
-    summaries: Dict[str, Any],
-    workspace: Path,
-    title: str,
-    subtitle: str,
-    include_audit_tables: bool = False,
-    appendix: Optional[Dict[str, Any]] = None,
-) -> Path:
-    media_files: List[Tuple[str, Path]] = []
-    media_map: Dict[str, Tuple[str, int, int]] = {}
-    rid_counter = 2  # rId1 styles, rId2 footer -> start media at rId3
-    rid_counter = 3
-    docpr_counter = 1
-
-    def register_image(rel_path: str) -> Optional[Tuple[str, int, int]]:
-        nonlocal rid_counter
-        norm = str(rel_path).replace("\\", "/")
-        if norm in media_map:
-            return media_map[norm]
-        fp = workspace / norm
-        if not fp.exists():
-            return None
-        with Image.open(fp) as im:
-            w_px, h_px = im.size
-        ext = fp.suffix.lower().lstrip(".") or "png"
-        if ext not in ("png", "jpg", "jpeg"):
-            ext = "png"
-        rid = f"rId{rid_counter}"
-        rid_counter += 1
-        media_name = f"media/img_{len(media_files) + 1:04d}.{ext}"
-        media_files.append((media_name, fp))
-        # Fit max width 15.2cm (5472000 EMU), max height 11.5cm (4140000 EMU)
-        max_cx = 5472000
-        max_cy = 4140000
-        cx = w_px * 9525
-        cy = h_px * 9525
-        scale = min(1.0, max_cx / max(1, cx), max_cy / max(1, cy))
-        cx = max(95250, int(cx * scale))
-        cy = max(95250, int(cy * scale))
-        info = (rid, cx, cy)
-        media_map[norm] = info
-        return info
-
-    def run_xml(text: str, bold: bool = False, size_hp: int = 20, color: str = "1F2937", code: bool = False) -> str:
-        font_face = "Consolas" if code else "Microsoft YaHei"
-        b_tag = "<w:b/>" if bold else ""
-        clean_t = str(text) if code else strip_rich_markup(text)
-        return (
-            f'<w:r><w:rPr><w:rFonts w:ascii="{font_face}" w:eastAsia="Microsoft YaHei" w:hAnsi="{font_face}"/>'
-            f'{b_tag}<w:sz w:val="{size_hp}"/><w:szCs w:val="{size_hp}"/><w:color w:val="{color}"/></w:rPr>'
-            f'<w:t xml:space="preserve">{xml_escape(clean_t)}</w:t></w:r>'
-        )
-
-    def para_xml(
-        content: str | List[str],
-        style: Optional[str] = None,
-        space_before: int = 40,
-        space_after: int = 70,
-        align: Optional[str] = None,
-        keep_next: bool = False,
-        page_break: bool = False,
-        bold: bool = False,
-        size_hp: int = 20,
-        color: str = "1F2937",
-    ) -> str:
-        ppr = []
-        if style:
-            ppr.append(f'<w:pStyle w:val="{style}"/>')
-        if keep_next:
-            ppr.append("<w:keepNext/>")
-        if page_break:
-            ppr.append("<w:pageBreakBefore/>")
-        if align:
-            ppr.append(f'<w:jc w:val="{align}"/>')
-        ppr.append(f'<w:spacing w:before="{space_before}" w:after="{space_after}" w:line="276" w:lineRule="auto"/>')
-        ppr_xml = f"<w:pPr>{''.join(ppr)}</w:pPr>"
-        if isinstance(content, list):
-            runs = "".join(content)
-        else:
-            lines = str(content).split("\n")
-            runs_parts = []
-            for idx, ln in enumerate(lines):
-                if idx > 0:
-                    runs_parts.append("<w:r><w:br/></w:r>")
-                runs_parts.append(run_xml(ln, bold=bold, size_hp=size_hp, color=color))
-            runs = "".join(runs_parts)
-        return f"<w:p>{ppr_xml}{runs}</w:p>"
-
-    def _as_text_block(val: Any) -> str:
-        if isinstance(val, list):
-            return "\n".join(str(x).strip() for x in val if str(x if x is not None else "").strip())
-        return str(val if val is not None else "")
-
-    def labeled_para(label: str, text: Any) -> str:
-        body_txt = _as_text_block(text)
-        if not body_txt.strip():
-            return ""
-        lbl_xml = para_xml(
-            [run_xml(label, bold=True, size_hp=20, color="14532D")],
-            space_before=70,
-            space_after=20,
-            keep_next=True,
-        )
-        body_xml = para_xml(body_txt, space_before=0, space_after=65, size_hp=20, color="1F2937")
-        return lbl_xml + body_xml
-
-    def card_box(lines: List[Tuple[str, bool, str]], bg_hex: str = "ECFDF5", accent_hex: str = "14532D") -> str:
-        inner = []
-        for text, is_b, col in lines:
-            inner.append(para_xml(text, space_before=20, space_after=40, bold=is_b, size_hp=19, color=col))
-        return (
-            '<w:tbl><w:tblPr><w:tblW w:w="9026" w:type="dxa"/>'
-            '<w:tblBorders><w:left w:val="single" w:sz="24" w:space="0" w:color="' + accent_hex + '"/>'
-            '<w:top w:val="none"/><w:right w:val="none"/><w:bottom w:val="none"/></w:tblBorders></w:tblPr>'
-            '<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc>'
-            '<w:tcPr><w:tcW w:w="9026" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="' + bg_hex + '"/>'
-            '<w:tcMar><w:top w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/>'
-            '<w:left w:w="180" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tcMar></w:tcPr>'
-            + "".join(inner)
-            + "</w:tc></w:tr></w:tbl>"
-        )
-
-    def word_table(headers: Sequence[str], rows: Sequence[Sequence[Any]], header_hex: str = "14532D") -> str:
-        n_cols = max(1, len(headers))
-        col_w = int(9026 / n_cols)
-        grid = "".join(f'<w:gridCol w:w="{col_w}"/>' for _ in range(n_cols))
-        hdr_cells = []
-        for h in headers:
-            hdr_cells.append(
-                f'<w:tc><w:tcPr><w:tcW w:w="{col_w}" w:type="dxa"/>'
-                f'<w:shd w:val="clear" w:color="auto" w:fill="{header_hex}"/></w:tcPr>'
-                + para_xml(str(h), space_before=20, space_after=20, bold=True, size_hp=18, color="FFFFFF")
-                + "</w:tc>"
-            )
-        tr_hdr = f'<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>{"".join(hdr_cells)}</w:tr>'
-        trs = [tr_hdr]
-        for r_idx, row in enumerate(rows):
-            fill = "FFFFFF" if r_idx % 2 == 0 else "F8FAFC"
-            cells = []
-            for ci in range(n_cols):
-                val = str(row[ci]) if ci < len(row) else ""
-                cells.append(
-                    f'<w:tc><w:tcPr><w:tcW w:w="{col_w}" w:type="dxa"/>'
-                    f'<w:shd w:val="clear" w:color="auto" w:fill="{fill}"/></w:tcPr>'
-                    + para_xml(val, space_before=20, space_after=20, size_hp=18, color="1F2937")
-                    + "</w:tc>"
-                )
-            trs.append(f'<w:tr><w:trPr><w:cantSplit/></w:trPr>{"".join(cells)}</w:tr>')
-        return (
-            '<w:tbl><w:tblPr><w:tblW w:w="9026" w:type="dxa"/>'
-            '<w:tblBorders>'
-            '<w:top w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>'
-            '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>'
-            '<w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
-            '<w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
-            '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
-            '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
-            '</w:tblBorders></w:tblPr>'
-            f'<w:tblGrid>{grid}</w:tblGrid>{"".join(trs)}</w:tbl>'
-        )
-
-    def img_para(rel_path: str, caption: str) -> str:
-        nonlocal docpr_counter
-        info = register_image(rel_path)
-        if not info:
-            return para_xml(f"[图片缺失: {rel_path}] {caption}", color="DC2626", size_hp=18)
-        rid, cx, cy = info
-        doc_id = docpr_counter
-        docpr_counter += 1
-        pic_xml = (
-            f'<w:p><w:pPr><w:jc w:val="center"/><w:keepNext/><w:spacing w:before="60" w:after="20"/></w:pPr>'
-            f'<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0" '
-            f'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">'
-            f'<wp:extent cx="{cx}" cy="{cy}"/>'
-            f'<wp:docPr id="{doc_id}" name="Img{doc_id}"/>'
-            f'<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
-            f'<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
-            f'<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
-            f'<pic:nvPicPr><pic:cNvPr id="{doc_id}" name="Img{doc_id}"/><pic:cNvPicPr/></pic:nvPicPr>'
-            f'<pic:blipFill><a:blip r:embed="{rid}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>'
-            f'<a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
-            f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
-            f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>'
-            f'</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
-        )
-        cap_xml = para_xml(caption, space_before=10, space_after=80, align="center", size_hp=17, color="475569")
-        return pic_xml + cap_xml
-
-    body: List[str] = []
-    # Cover
-    body.append(para_xml(title, style="Title", space_before=900, space_after=120, align="center"))
-    body.append(para_xml(subtitle, space_before=40, space_after=240, align="center", size_hp=24, color="475569"))
-    st = summaries["stats"]
-    body.append(
-        card_box(
-            [
-                (f"整理范围：共 {st['chapters']} 章，{st['kps']} 个知识点", True, "14532D"),
-                (f"配图规模：原课件图 {st['original_images']} 张 + 自绘辅助图 {st['aux_figures']} 张（均明确标注“非原图”）", False, "1F2937"),
-                ("适用场景：Word 深度精读 + StarNote / 平板分屏高亮批注", False, "475569"),
-            ]
-        )
-    )
-    body.append(para_xml("总目录概览", style="Heading1", page_break=True))
-    toc_rows = [
-        [f"第 {ch['chapter_num']} 章", _clean_chapter_title(ch["chapter_title"]), ch.get("ppt_range", ""), str(sum(len(s.get("knowledge_points", [])) for s in ch.get("sections", [])))]
-        for ch in chapters
-    ]
-    body.append(word_table(["章节", "章节标题", "覆盖课件范围", "知识点数"], toc_rows))
-
-    def _append_docx_exercise_card(
-        ex: Dict[str, Any],
-        default_num: str,
-        default_type: str,
-        accent_hex: str,
-        title_hex: str,
-    ) -> None:
-        q_num = str(ex.get("number") or default_num)
-        syl_tag = " [★ 大纲点名]" if ex.get("syllabus_named") else ""
-        q_lines: List[Tuple[str, bool, str]] = [
-            (f"{q_num}（{ex.get('type', default_type)}）{syl_tag}", True, title_hex),
-            (str(ex.get("stem") or ex.get("question") or ""), False, "111827"),
-        ]
-        for opt in ex.get("options", []) or []:
-            q_lines.append((f"  {opt}", False, "334155"))
-        q_lines.append((f"【参考答案】{ex.get('answer', '')}", True, "14532D"))
-        expl = str(ex.get("ppt_explanation") or ex.get("explanation") or "").strip()
-        supp = str(ex.get("supplement_explanation") or "").strip()
-        if expl:
-            tag = "【AI补充解析】" if ex.get("ai_supplemented") and not ex.get("ppt_explanation") else "【解析】"
-            q_lines.append((f"{tag}{expl}", False, "1F2937"))
-        if supp:
-            q_lines.append((f"【补充解析】{supp}", False, "1F2937"))
-        body.append(card_box(q_lines, bg_hex="F8FAFC", accent_hex=accent_hex))
-        for fig in ex.get("figures", []) or []:
-            if isinstance(fig, dict) and fig.get("file"):
-                body.append(img_para(fig["file"], str(fig.get("caption", "题干配图") or "题干配图")))
-
-    def _append_docx_exercise_refs(refs: Any, heading: str) -> None:
-        if not refs:
-            return
-        lines: List[Tuple[str, bool, str]] = [(f"📖 {heading}", True, "B45309")]
-        for item in refs:
-            if isinstance(item, str):
-                t = item.strip()
-                if t:
-                    lines.append((f"• {t}", False, "1F2937"))
-            elif isinstance(item, dict):
-                t = str(item.get("title") or item.get("number") or "").strip()
-                if not t:
-                    continue
-                src = str(item.get("source") or "").strip()
-                note = str(item.get("syllabus_note") or item.get("note") or "").strip()
-                line = f"• {t}" + (f" [{src}]" if src else "") + (f" — {note}" if note else "")
-                lines.append((line, False, "1F2937"))
-        if len(lines) > 1:
-            body.append(card_box(lines, bg_hex="FFFBEB", accent_hex="D97706"))
-
-    # Chapters
-    for ch in chapters:
-        body.append(para_xml(format_chapter_heading(ch["chapter_num"], ch["chapter_title"]), style="Heading1", page_break=True))
-        if ch.get("ppt_range"):
-            body.append(labeled_para("课件范围", ch["ppt_range"]))
-        sc = ch.get("syllabus_card")
-        if isinstance(sc, dict) and (sc.get("core") or sc.get("exam") or sc.get("named")):
-            sc_title = str(sc.get("title") or f"第{ch['chapter_num']}章 复习大纲高频考点")
-            sc_lines: List[Tuple[str, bool, str]] = [(f"★ {sc_title}", True, "92400E")]
-            for item in (sc.get("core") or []):
-                sc_lines.append((f"• {item}", False, "1F2937"))
-            if sc.get("exam"):
-                sc_lines.append((f"一般考点：{'；'.join(sc['exam'])}", False, "475569"))
-            if sc.get("named"):
-                sc_lines.append((f"点名习题 / 实验 / 图表：{' ｜ '.join(sc['named'])}", True, "B45309"))
-            body.append(card_box(sc_lines, bg_hex="FFFBEB", accent_hex="D97706"))
-        _append_docx_exercise_refs(ch.get("exercise_refs"), "本章大纲点名 · 书本自查题（原题见教材，自行翻书）")
-        if include_audit_tables or not (isinstance(sc, dict) and (sc.get("core") or sc.get("exam") or sc.get("named"))):
-            if ch.get("knowledge_framework"):
-                body.append(card_box([("知识框架总览", True, "14532D"), (ch["knowledge_framework"], False, "1F2937")]))
-            if ch.get("learning_objectives"):
-                objs = [("学习目标与能力要求", True, "4338CA")] + [(f"• {o}", False, "1F2937") for o in ch["learning_objectives"]]
-                body.append(card_box(objs, bg_hex="EEF2FF", accent_hex="4338CA"))
-            if ch.get("key_points_and_pitfalls"):
-                kpp = [("本章重点与高频易错点", True, "B45309")] + [(f"• {p}", False, "1F2937") for p in ch["key_points_and_pitfalls"]]
-                body.append(card_box(kpp, bg_hex="FFFBEB", accent_hex="B45309"))
-
-        for sec in ch.get("sections", []) or []:
-            sec_sfx = _format_exam_suffix(sec.get("exam_level"), sec.get("named_exercises"))
-            body.append(para_xml(f"{sec['sec_id']} {sec['sec_title']}{sec_sfx}", style="Heading2"))
-            if sec.get("summary"):
-                sum_txt = _as_text_block(sec["summary"])
-                if sum_txt.strip():
-                    body.append(para_xml(sum_txt, size_hp=20, color="334155"))
-            for kp in sec.get("knowledge_points", []) or []:
-                kp_sfx = _format_exam_suffix(kp.get("exam_level"), kp.get("named_exercises"))
-                src_p = f"（{kp.get('ppt_source', '')}）" if kp.get("ppt_source") else ""
-                body.append(para_xml(f"{kp['kp_id']} {kp['kp_title']}{src_p}{kp_sfx}", style="Heading3"))
-
-                # Group images by normalized `after` anchor so images stay beside their points
-                d_img_buckets: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
-                for oimg in kp.get("original_images", []) or []:
-                    if not isinstance(oimg, dict) or is_dir_or_cover_slide(oimg):
-                        continue
-                    ak = str(oimg.get("after") or oimg.get("anchor") or oimg.get("position") or "").strip().lower()
-                    ak = "_default" if (not ak or ak in ("default", "auto", "inline")) else ak
-                    d_img_buckets.setdefault(ak, ([], []))[0].append(oimg)
-                for aimg in kp.get("aux_figures", []) or []:
-                    if not isinstance(aimg, dict):
-                        continue
-                    ak = str(aimg.get("after") or aimg.get("anchor") or aimg.get("position") or "").strip().lower()
-                    ak = "_default" if (not ak or ak in ("default", "auto", "inline")) else ak
-                    d_img_buckets.setdefault(ak, ([], []))[1].append(aimg)
-
-                def _emit_docx_imgs(anchor_key: str) -> None:
-                    o_l, a_l = d_img_buckets.pop(anchor_key, ([], []))
-                    for oimg in o_l:
-                        body.append(img_para(oimg.get("file", ""), compact_orig_caption(oimg)))
-                    for aimg in a_l:
-                        cap = str(aimg.get("caption", "非原图") or "").strip()
-                        if aimg.get("legend"):
-                            cap += f"（{aimg['legend']}）"
-                        body.append(img_para(aimg.get("file", ""), cap))
-
-                has_def = bool(kp.get("definition"))
-                if has_def:
-                    def_txt = _as_text_block(kp["definition"])
-                    if def_txt.strip():
-                        body.append(para_xml(def_txt, size_hp=20, color="1F2937"))
-                    _emit_docx_imgs("definition")
-                mech_val = kp.get("mechanism")
-                if mech_val:
-                    mech_t = str(kp.get("mechanism_title") or "").strip()
-                    if isinstance(mech_val, list) and any(k.startswith("mechanism:") for k in d_img_buckets):
-                        if has_def or mech_t:
-                            body.append(para_xml(mech_t or "原理与要点", bold=True, size_hp=20, color="14532D", keep_next=True))
-                        for m_i, m_item in enumerate(mech_val):
-                            mt = _as_text_block(m_item)
-                            if mt.strip():
-                                body.append(para_xml(mt, size_hp=20, color="1F2937"))
-                            _emit_docx_imgs(f"mechanism:{m_i}")
-                        _emit_docx_imgs("mechanism")
-                    else:
-                        if has_def or mech_t:
-                            body.append(labeled_para(mech_t or "原理与要点", mech_val))
-                        else:
-                            mt = _as_text_block(mech_val)
-                            if mt.strip():
-                                body.append(para_xml(mt, size_hp=20, color="1F2937"))
-                        _emit_docx_imgs("mechanism")
-                if kp.get("steps"):
-                    st_title = str(kp.get("steps_title") or "").strip() or "执行步骤"
-                    st_lines: List[Tuple[str, bool, str]] = [(st_title, True, "14532D")]
-                    for st_i, st_item in enumerate(kp["steps"], 1):
-                        if isinstance(st_item, dict):
-                            t_s = str(st_item.get("title", "") or "").strip()
-                            d_s = str(st_item.get("desc", "") or "").strip()
-                            st_lines.append((f"{st_i}. {t_s}" + (f"：{d_s}" if d_s else ""), False, "1F2937"))
-                        else:
-                            st_lines.append((f"{st_i}. {st_item}", False, "1F2937"))
-                    body.append(card_box(st_lines, bg_hex="F8FAFC", accent_hex="14532D"))
-                    _emit_docx_imgs("steps")
-                _emit_docx_imgs("_default")
-                if kp.get("formulas"):
-                    f_lines = [("公式与定量关系", True, "14532D")] + [(str(f), False, "1F2937") for f in kp["formulas"]]
-                    body.append(card_box(f_lines))
-                    _emit_docx_imgs("formulas")
-                if kp.get("code"):
-                    c_blk = kp["code"]
-                    if isinstance(c_blk, dict):
-                        c_raw = str(c_blk.get("code", ""))
-                        c_note = str(c_blk.get("notes", "") or "")
-                        c_title = str(c_blk.get("title") or "代码与配置")
-                    else:
-                        c_raw, c_note, c_title = str(c_blk), "", "代码与配置"
-                    if c_raw.strip():
-                        c_lines: List[Tuple[str, bool, str]] = [(c_title, True, "334155"), (c_raw, False, "0F172A")]
-                        if c_note.strip():
-                            c_lines.append((f"说明：{c_note}", False, "475569"))
-                        body.append(card_box(c_lines, bg_hex="F1F5F9", accent_hex="334155"))
-                    _emit_docx_imgs("code")
-                if kp.get("fields"):
-                    f_rows = [[x.get("name", ""), x.get("size_or_type", x.get("size", "")), x.get("meaning", "")] for x in kp["fields"]]
-                    body.append(word_table(["字段 / 参数", "位宽 / 类型", "精确含义"], f_rows))
-                    _emit_docx_imgs("fields")
-                for t_idx, tbl in enumerate(kp.get("tables", []) or []):
-                    if tbl.get("title"):
-                        body.append(para_xml(f"表：{tbl['title']}", bold=True, size_hp=19, color="14532D", keep_next=True))
-                    if tbl.get("headers"):
-                        body.append(word_table(tbl["headers"], tbl.get("rows", [])))
-                    _emit_docx_imgs(f"tables:{t_idx}")
-                if kp.get("tables"):
-                    _emit_docx_imgs("tables")
-                ex_valid = [ex for ex in (kp.get("examples", []) or []) if _as_text_block(ex).strip()]
-                for ex_idx, ex in enumerate(ex_valid, 1):
-                    ex_lbl = "实例说明" if len(ex_valid) == 1 else f"实例说明 {ex_idx}"
-                    body.append(labeled_para(ex_lbl, ex))
-                if ex_valid:
-                    _emit_docx_imgs("examples")
-                for rem_k in list(d_img_buckets.keys()):
-                    _emit_docx_imgs(rem_k)
-                if kp.get("pitfalls"):
-                    pf_lines = [("易错点提醒", True, "DC2626")] + [(f"• {p}", False, "1F2937") for p in kp["pitfalls"]]
-                    body.append(card_box(pf_lines, bg_hex="FEF2F2", accent_hex="DC2626"))
-                for co in kp.get("callouts", []) or []:
-                    if not isinstance(co, dict):
-                        continue
-                    raw_style = co.get("style")
-                    co_style = "exam" if (raw_style is None or str(raw_style).strip() == "") else (
-                        str(raw_style).strip().lower() if str(raw_style).strip().lower() in ("exam", "tip", "warn", "note") else "tip"
-                    )
-                    co_txt = _as_text_block(co.get("content"))
-                    if not co_txt.strip():
-                        continue
-                    co_map = {
-                        "exam": ("FFFBEB", "D97706", "B45309"),
-                        "tip": ("ECFDF5", "14532D", "14532D"),
-                        "warn": ("FEF2F2", "DC2626", "B91C1C"),
-                        "note": ("EFF6FF", "1D4ED8", "1E40AF"),
-                    }
-                    bg_h, acc_h, hd_h = co_map[co_style]
-                    co_lines: List[Tuple[str, bool, str]] = []
-                    if str(co.get("heading") or "").strip():
-                        co_lines.append((str(co["heading"]).strip(), True, hd_h))
-                    for ln in co_txt.split("\n"):
-                        if ln.strip():
-                            co_lines.append((ln, False, "1F2937"))
-                    if co_lines:
-                        body.append(card_box(co_lines, bg_hex=bg_h, accent_hex=acc_h))
-                for iex_idx, iex in enumerate(kp.get("exercises", []) or [], 1):
-                    if isinstance(iex, dict):
-                        _append_docx_exercise_card(iex, f"随堂练习 {iex_idx}", "随堂练习", "0284C7", "0369A1")
-                _append_docx_exercise_refs(kp.get("exercise_refs"), "大纲点名 · 书本自查题（原题见教材，自行翻书）")
-
-            for sex_idx, sex in enumerate(sec.get("exercises", []) or [], 1):
-                if isinstance(sex, dict):
-                    _append_docx_exercise_card(sex, f"随堂练习 {sex_idx}", "随堂练习", "0284C7", "0369A1")
-            _append_docx_exercise_refs(sec.get("exercise_refs"), "本节大纲点名 · 书本自查题（原题见教材，自行翻书）")
-
-        ch_mock_exs = list(ch.get("mock_exercises") or []) + list(ch.get("exercises") or [])
-        if ch_mock_exs:
-            ex_title = str(ch.get("exercises_title") or "").strip() or f"本章模拟练习与解析（{len(ch_mock_exs)} 题）"
-            body.append(para_xml(ex_title, style="Heading2"))
-            for ex_idx, ex in enumerate(ch_mock_exs, 1):
-                if isinstance(ex, dict):
-                    _append_docx_exercise_card(ex, f"模拟练习 {ex_idx}", "模拟练习", "14532D", "1D4ED8")
-
-        # Chapter tables (opt-in only)
-        if include_audit_tables and ch.get("coverage_table"):
-            body.append(para_xml(f"第{ch['chapter_num']}章 课件逐页覆盖对照表", style="Heading2"))
-            rows = [[x.get("source", ""), x.get("topic", ""), x.get("target_sec", ""), x.get("status", "已覆盖")] for x in ch["coverage_table"]]
-            body.append(word_table(["课件来源", "覆盖主题", "对应章节", "状态"], rows))
-
-    # Global Summaries
-    if len(chapters) > 1 or summaries["terms"] or summaries["formulas"] or summaries["protocols"] or summaries["comparisons"]:
-        body.append(para_xml("全书核心汇总", style="Heading1", page_break=True))
-        if summaries["terms"]:
-            body.append(para_xml("核心术语表", style="Heading2"))
-            t_rows = [[x.get("chapter", ""), x.get("term", ""), x.get("abbr", ""), x.get("meaning", "")] for x in summaries["terms"]]
-            body.append(word_table(["所属章节", "术语", "缩写", "精确释义"], t_rows))
-        if summaries["formulas"]:
-            body.append(para_xml("核心公式与计算汇总", style="Heading2"))
-            f_rows = [[x.get("chapter", ""), x.get("name", ""), x.get("expr", ""), f"{x.get('variables', '')} {x.get('condition', '')}".strip()] for x in summaries["formulas"]]
-            body.append(word_table(["所属章节", "公式名称", "表达式", "参数与适用条件"], f_rows))
-        if summaries["protocols"]:
-            body.append(para_xml("核心机制与方案总览", style="Heading2"))
-            p_rows = [[x.get("chapter", ""), x.get("name", ""), x.get("layer_or_scope", x.get("layer", "")), x.get("summary", "")] for x in summaries["protocols"]]
-            body.append(word_table(["所属章节", "名称", "层次/范围", "核心要点"], p_rows))
-        if summaries["comparisons"]:
-            body.append(para_xml("重点对比辨析汇总", style="Heading2"))
-            for comp in summaries["comparisons"]:
-                if comp.get("title"):
-                    body.append(para_xml(f"[{comp.get('chapter', '')}] {comp['title']}", bold=True, size_hp=19, color="4338CA", keep_next=True))
-                if comp.get("headers"):
-                    body.append(word_table(comp["headers"], comp.get("rows", [])))
-        if include_audit_tables and summaries["six_dim"]:
-            body.append(para_xml("考前六维复习索引", style="Heading2"))
-            s_rows = [[d["label"], str(d["count"]), "；".join(d["items"][:12]) + (" 等" if len(d["items"]) > 12 else "")] for d in summaries["six_dim"]]
-            body.append(word_table(["复习维度", "命中数", "关联知识点示例"], s_rows))
-
-    # Optional Appendix
-    if isinstance(appendix, dict) and any(appendix.get(k) for k in ("syllabus_outline", "checklist", "comparisons", "commands", "terms")):
-        app_title = str(appendix.get("title") or "复习大纲考前速查专题")
-        body.append(para_xml(f"★ {app_title}", style="Heading1", page_break=True))
-        if appendix.get("intro"):
-            body.append(para_xml(str(appendix["intro"]), size_hp=19, color="334155"))
-        if appendix.get("syllabus_outline"):
-            body.append(para_xml("复习大纲正文与索引", style="Heading2"))
-            for ch_idx_s, ch_grp in enumerate(appendix["syllabus_outline"], 1):
-                if not isinstance(ch_grp, dict):
-                    continue
-                items = ch_grp.get("items") or []
-                if not items:
-                    continue
-                ch_head = str(ch_grp.get("chapter") or f"第 {ch_idx_s} 章").strip()
-                if ch_head:
-                    body.append(para_xml(ch_head, style="Heading3"))
-                s_rows = []
-                for it in items:
-                    if not isinstance(it, dict):
-                        continue
-                    tgts = " / ".join(
-                        str(t.get("label") or t.get("ref") or "").strip()
-                        for t in (it.get("targets") or [])
-                        if isinstance(t, dict) and (t.get("label") or t.get("ref"))
-                    ) or "—"
-                    s_rows.append([str(it.get("num", "") or ""), str(it.get("text", "") or ""), tgts])
-                if s_rows:
-                    body.append(word_table(["序号", "大纲考点内容", "关联章节 / 知识点"], s_rows))
-        if appendix.get("checklist"):
-            body.append(para_xml("考前点名习题与实验打卡表", style="Heading2"))
-            c_rows = [
-                [x.get("chapter", ""), x.get("item", x.get("label", "")), x.get("points", x.get("desc", "")), x.get("target_sec", "")]
-                for x in appendix["checklist"]
-                if isinstance(x, dict)
-            ]
-            body.append(word_table(["所属章节", "点名习题 / 实验 / 图表", "核心考点与答题关键", "对应小节"], c_rows))
-        if appendix.get("comparisons"):
-            body.append(para_xml("横向归纳比较详解", style="Heading2"))
-            for comp in appendix["comparisons"]:
-                if not isinstance(comp, dict):
-                    continue
-                if comp.get("title"):
-                    body.append(para_xml(str(comp["title"]), style="Heading3"))
-                if comp.get("headers"):
-                    body.append(word_table(comp["headers"], comp.get("rows", [])))
-        if appendix.get("commands"):
-            body.append(para_xml("核心命令 / 工具速查", style="Heading2"))
-            cmds = appendix["commands"]
-            if isinstance(cmds, dict) and cmds.get("headers"):
-                body.append(word_table(cmds["headers"], cmds.get("rows", [])))
-            else:
-                cmd_rows = [
-                    [c.get("category", c.get("group", "")), c.get("command", c.get("name", "")), c.get("usage", c.get("desc", ""))]
-                    for c in cmds
-                    if isinstance(c, dict)
-                ]
-                body.append(word_table(["类别", "命令 / 工具", "常用法与考点说明"], cmd_rows))
-        if appendix.get("terms"):
-            body.append(para_xml("必知核心术语速记", style="Heading2"))
-            t_rows = [
-                [t.get("term", ""), t.get("full_name", t.get("abbr", "")), t.get("meaning", t.get("desc", ""))]
-                for t in appendix["terms"]
-                if isinstance(t, dict)
-            ]
-            body.append(word_table(["术语", "全称 / 缩写", "核心释义与考点"], t_rows))
-
-    doc_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
-        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-        "<w:body>"
-        + "".join(body)
-        + '<w:sectPr><w:footerReference w:type="default" r:id="rId2"/>'
-        '<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:footer="680"/></w:sectPr>'
-        "</w:body></w:document>"
-    )
-
-    rels_extra = "".join(
-        f'<Relationship Id="rId{idx + 3}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{name}"/>'
-        for idx, (name, _) in enumerate(media_files)
-    )
-    doc_rels_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
-        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>'
-        + rels_extra
-        + "</Relationships>"
-    )
-    pkg_rels_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
-        "</Relationships>"
-    )
-    content_types_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-        '<Default Extension="xml" ContentType="application/xml"/>'
-        '<Default Extension="png" ContentType="image/png"/>'
-        '<Default Extension="jpg" ContentType="image/jpeg"/>'
-        '<Default Extension="jpeg" ContentType="image/jpeg"/>'
-        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
-        '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
-        '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>'
-        "</Types>"
-    )
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types_xml)
-        zf.writestr("_rels/.rels", pkg_rels_xml)
-        zf.writestr("word/document.xml", doc_xml)
-        zf.writestr("word/styles.xml", _docx_styles_xml())
-        zf.writestr("word/footer1.xml", _docx_footer_xml(title))
-        zf.writestr("word/_rels/document.xml.rels", doc_rels_xml)
-        for media_name, src_fp in media_files:
-            zf.write(src_fp, f"word/{media_name}")
-    return out_path
-
-
-def write_uncertainties_docx(out_path: Path, uncertainties: Sequence[Dict[str, Any]], title: str) -> Path:
-    rows_xml = []
-    headers = ["所属章节", "位置 / 课件出处", "待确认问题", "核查说明"]
-    col_w = [1800, 2200, 2600, 2426]
-    grid = "".join(f'<w:gridCol w:w="{w}"/>' for w in col_w)
-    hdr_cells = "".join(
-        f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="14532D"/></w:tcPr>'
-        f'<w:p><w:r><w:rPr><w:b/><w:sz w:val="19"/><w:color w:val="FFFFFF"/></w:rPr><w:t>{xml_escape(h)}</w:t></w:r></w:p></w:tc>'
-        for h, w in zip(headers, col_w)
-    )
-    rows_xml.append(f'<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>{hdr_cells}</w:tr>')
-    data_list = list(uncertainties) or [{"chapter": "全书", "location": "全部章节", "issue": "无未决遗漏项", "note": "全部分片校验通过"}]
-    for idx, u in enumerate(data_list):
-        fill = "FFFFFF" if idx % 2 == 0 else "F8FAFC"
-        vals = [u.get("chapter", ""), u.get("location", ""), u.get("issue", ""), u.get("note", "")]
-        cells = "".join(
-            f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="{fill}"/></w:tcPr>'
-            f'<w:p><w:r><w:rPr><w:sz w:val="18"/><w:color w:val="1F2937"/></w:rPr><w:t xml:space="preserve">{xml_escape(str(v))}</w:t></w:r></w:p></w:tc>'
-            for v, w in zip(vals, col_w)
-        )
-        rows_xml.append(f'<w:tr><w:trPr><w:cantSplit/></w:trPr>{cells}</w:tr>')
-
-    doc_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
-        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>'
-        f'<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>{xml_escape(title)} — 待确认与遗漏清单</w:t></w:r></w:p>'
-        f'<w:p><w:r><w:t>共记录 {len(uncertainties)} 条待确认项。</w:t></w:r></w:p>'
-        f'<w:tbl><w:tblPr><w:tblW w:w="9026" w:type="dxa"/><w:tblBorders>'
-        '<w:top w:val="single" w:sz="6" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="6" w:color="CBD5E1"/>'
-        '<w:left w:val="single" w:sz="4" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:color="CBD5E1"/>'
-        '<w:insideH w:val="single" w:sz="4" w:color="E2E8F0"/><w:insideV w:val="single" w:sz="4" w:color="E2E8F0"/>'
-        f'</w:tblBorders></w:tblPr><w:tblGrid>{grid}</w:tblGrid>{"".join(rows_xml)}</w:tbl>'
-        '<w:sectPr><w:footerReference w:type="default" r:id="rId2"/>'
-        '<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>'
-        '</w:body></w:document>'
-    )
-    rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
-        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>'
-        '</Relationships>'
-    )
-    pkg_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
-        '</Relationships>'
-    )
-    cts = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-        '<Default Extension="xml" ContentType="application/xml"/>'
-        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
-        '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
-        '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>'
-        '</Types>'
-    )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", cts)
-        zf.writestr("_rels/.rels", pkg_rels)
-        zf.writestr("word/document.xml", doc_xml)
-        zf.writestr("word/styles.xml", _docx_styles_xml())
-        zf.writestr("word/footer1.xml", _docx_footer_xml(f"{title} 待确认清单"))
-        zf.writestr("word/_rels/document.xml.rels", rels)
-    return out_path
-
-
-# ---------------------------------------------------------------------------
-# PDF Outline (/Outlines) & Clickable TOC (/Link) Pure-Python Injector
-# ---------------------------------------------------------------------------
-
-@dataclass
-class OutlineNode:
-    title: str
-    page_num: int  # 1-based
-    y_px: float
-    level: int     # 1, 2, or 3
-    children: List["OutlineNode"] = field(default_factory=list)
-
-
-@dataclass
-class TocLinkRect:
-    src_page: int       # 1-based
-    x_px: float
-    y_px: float
-    w_px: float
-    h_px: float
-    dst_page: int       # 1-based
-    dst_y_px: float
-
-
-def _pdf_utf16_hex(text: str) -> str:
-    data = b"\xfe\xff" + str(text).encode("utf-16-be")
-    return "<" + data.hex().upper() + ">"
-
-
-def inject_pdf_outlines_and_links(
-    pdf_path: Path,
-    outline_roots: Sequence[OutlineNode],
-    toc_links: Sequence[TocLinkRect],
-    page_w_px: float,
-    page_h_px: float,
-) -> None:
-    """
-    Append a clean PDF 1.4 incremental update containing hierarchical /Outlines
-    (UTF-16BE BOM titles) and clickable TOC /Link annotations.
-    """
-    if not outline_roots and not toc_links:
-        return
-
-    raw = pdf_path.read_bytes()
-    sx_matches = list(re.finditer(rb"startxref\s+(\d+)\s+%%EOF", raw))
-    if not sx_matches:
-        raise RuntimeError(f"{pdf_path.name}: 未找到 startxref，无法注入 PDF 目录大纲")
-    old_startxref = int(sx_matches[-1].group(1))
-
-    # Extract /Size, /Root, /Info, /ID from last trailer
-    tr_matches = list(re.finditer(rb"trailer\s*<<(.*?)>>\s*startxref", raw, re.S))
-    if not tr_matches:
-        raise RuntimeError(f"{pdf_path.name}: 未找到 trailer")
-    trailer_body = tr_matches[-1].group(1)
-
-    m_size = re.search(rb"/Size\s+(\d+)", trailer_body)
-    m_root = re.search(rb"/Root\s+(\d+)\s+0\s+R", trailer_body)
-    m_info = re.search(rb"/Info\s+(\d+\s+0\s+R)", trailer_body)
-    m_id = re.search(rb"/ID\s+(\[.*?\])", trailer_body, re.S)
-    if not m_size or not m_root:
-        raise RuntimeError(f"{pdf_path.name}: trailer 缺少 /Size 或 /Root")
-
-    next_obj_id = int(m_size.group(1))
-    root_id = int(m_root.group(1))
-
-    # Parse all existing non-stream object headers to locate Catalog, Pages Kids, and per-page Annots
-    objs: Dict[int, bytes] = {}
-    for m in re.finditer(rb"(?:^|\n)(\d+)\s+0\s+obj\b(.*?)endobj", raw, re.S):
-        objs[int(m.group(1))] = m.group(2)
-
-    cat_body = objs.get(root_id, b"")
-    m_pages = re.search(rb"/Pages\s+(\d+)\s+0\s+R", cat_body)
-    if not m_pages:
-        raise RuntimeError(f"{pdf_path.name}: Catalog 缺少 /Pages")
-    pages_id = int(m_pages.group(1))
-    pages_body = objs.get(pages_id, b"")
-    m_kids = re.search(rb"/Kids\s*\[(.*?)\]", pages_body, re.S)
-    if not m_kids:
-        raise RuntimeError(f"{pdf_path.name}: Pages 缺少 /Kids")
-    page_obj_ids = [int(x) for x in re.findall(rb"(\d+)\s+0\s+R", m_kids.group(1))]
-    if not page_obj_ids:
-        return
-
-    def alloc_id() -> int:
-        nonlocal next_obj_id
-        oid = next_obj_id
-        next_obj_id += 1
-        return oid
-
-    def to_pdf_y(y_px: float) -> float:
-        y_pt = PAGE_H_PT - (y_px * (PAGE_H_PT / page_h_px))
-        return max(0.0, min(PAGE_H_PT, y_pt))
-
-    def to_pdf_x(x_px: float) -> float:
-        x_pt = x_px * (PAGE_W_PT / page_w_px)
-        return max(0.0, min(PAGE_W_PT, x_pt))
-
-    updated_objs: Dict[int, bytes] = {}
-
-    # 1. Allocate Outline tree objects
-    outline_root_id = alloc_id() if outline_roots else None
-
-    def assign_ids(nodes: Sequence[OutlineNode]) -> List[Tuple[OutlineNode, int, List[Any]]]:
-        res = []
-        for nd in nodes:
-            oid = alloc_id()
-            sub = assign_ids(nd.children)
-            res.append((nd, oid, sub))
-        return res
-
-    assigned = assign_ids(outline_roots)
-
-    def count_descendants_open(node_tuple: Tuple[OutlineNode, int, List[Any]]) -> int:
-        nd, _, sub = node_tuple
-        if not sub:
-            return 0
-        # Open level 1 chapters (show their sections), collapse level 2 sections by default
-        is_open = nd.level == 1
-        visible = 0
-        for ch_t in sub:
-            visible += 1
-            if is_open:
-                c = count_descendants_open(ch_t)
-                if c > 0:
-                    visible += c
-        return visible if is_open else -len(sub)
-
-    def emit_outline_level(items: List[Tuple[OutlineNode, int, List[Any]]], parent_id: int) -> None:
-        for i, (nd, oid, sub) in enumerate(items):
-            prev_line = f"/Prev {items[i - 1][1]} 0 R\n" if i > 0 else ""
-            next_line = f"/Next {items[i + 1][1]} 0 R\n" if i + 1 < len(items) else ""
-            pg_idx = max(0, min(len(page_obj_ids) - 1, nd.page_num - 1))
-            pg_ref = page_obj_ids[pg_idx]
-            dest_y = to_pdf_y(nd.y_px)
-            children_lines = ""
-            if sub:
-                cnt_val = count_descendants_open((nd, oid, sub))
-                children_lines = f"/First {sub[0][1]} 0 R\n/Last {sub[-1][1]} 0 R\n/Count {cnt_val}\n"
-            body_str = (
-                f"<<\n/Title {_pdf_utf16_hex(nd.title)}\n"
-                f"/Parent {parent_id} 0 R\n"
-                f"{prev_line}{next_line}{children_lines}"
-                f"/Dest [{pg_ref} 0 R /XYZ 0 {dest_y:.2f} 0]\n>>"
-            )
-            updated_objs[oid] = body_str.encode("ascii")
-            if sub:
-                emit_outline_level(sub, oid)
-
-    if outline_root_id is not None and assigned:
-        total_top_visible = len(assigned)
-        for ch_t in assigned:
-            c = count_descendants_open(ch_t)
-            if c > 0:
-                total_top_visible += c
-        root_outline_str = (
-            f"<<\n/Type /Outlines\n/First {assigned[0][1]} 0 R\n"
-            f"/Last {assigned[-1][1]} 0 R\n/Count {total_top_visible}\n>>"
-        )
-        updated_objs[outline_root_id] = root_outline_str.encode("ascii")
-        emit_outline_level(assigned, outline_root_id)
-
-        # Update Catalog cleanly
-        cat_clean = cat_body.strip()
-        if cat_clean.startswith(b"<<") and cat_clean.endswith(b">>"):
-            inner_cat = cat_clean[2:-2]
-            inner_cat = re.sub(rb"/Outlines\s+\d+\s+0\s+R", b"", inner_cat)
-            inner_cat = re.sub(rb"/PageMode\s+/\w+", b"", inner_cat)
-            new_cat = (
-                b"<<\n" + inner_cat.strip()
-                + f"\n/Outlines {outline_root_id} 0 R\n/PageMode /UseOutlines\n>>".encode("ascii")
-            )
-            updated_objs[root_id] = new_cat
-
-    # 2. Allocate clickable TOC /Link annotations grouped by source page
-    links_by_page: Dict[int, List[int]] = {}
-    for lnk in toc_links:
-        src_idx = max(0, min(len(page_obj_ids) - 1, lnk.src_page - 1))
-        dst_idx = max(0, min(len(page_obj_ids) - 1, lnk.dst_page - 1))
-        annot_id = alloc_id()
-        x1 = to_pdf_x(lnk.x_px)
-        x2 = to_pdf_x(lnk.x_px + lnk.w_px)
-        y_top = to_pdf_y(lnk.y_px)
-        y_bot = to_pdf_y(lnk.y_px + lnk.h_px)
-        dst_y = to_pdf_y(lnk.dst_y_px)
-        annot_str = (
-            f"<<\n/Type /Annot\n/Subtype /Link\n"
-            f"/Rect [{x1:.2f} {min(y_bot, y_top):.2f} {x2:.2f} {max(y_bot, y_top):.2f}]\n"
-            f"/Border [0 0 0]\n/H /I\n"
-            f"/Dest [{page_obj_ids[dst_idx]} 0 R /XYZ 0 {dst_y:.2f} 0]\n>>"
-        )
-        updated_objs[annot_id] = annot_str.encode("ascii")
-        links_by_page.setdefault(src_idx, []).append(annot_id)
-
-    for src_idx, annot_ids in links_by_page.items():
-        pg_oid = page_obj_ids[src_idx]
-        pg_body = objs.get(pg_oid, b"")
-        m_ann = re.search(rb"/Annots\s+(\d+)\s+0\s+R", pg_body)
-        refs_str = " ".join(f"{aid} 0 R" for aid in annot_ids)
-        if m_ann:
-            ann_arr_id = int(m_ann.group(1))
-            old_arr = objs.get(ann_arr_id, b"[ ]").decode("ascii", errors="ignore")
-            inner = old_arr.strip().lstrip("[").rstrip("]").strip()
-            combined = f"[ {inner} {refs_str} ]".strip()
-            updated_objs[ann_arr_id] = combined.encode("ascii")
-        else:
-            pg_clean = pg_body.strip()
-            if pg_clean.startswith(b"<<") and pg_clean.endswith(b">>"):
-                inner_pg = pg_clean[2:-2].strip()
-                updated_objs[pg_oid] = (
-                    b"<<\n" + inner_pg + f"\n/Annots [ {refs_str} ]\n>>".encode("ascii")
-                )
-
-    if not updated_objs:
-        return
-
-    # 3. Emit incremental update bytes with contiguous xref subsections
-    buf = bytearray(raw)
-    if not buf.endswith(b"\n"):
-        buf.extend(b"\n")
-
-    offsets: Dict[int, int] = {}
-    for oid in sorted(updated_objs.keys()):
-        offsets[oid] = len(buf)
-        buf.extend(f"{oid} 0 obj\n".encode("ascii"))
-        buf.extend(updated_objs[oid])
-        buf.extend(b"\nendobj\n")
-
-    xref_offset = len(buf)
-    buf.extend(b"xref\n")
-    sorted_ids = sorted(offsets.keys())
-    groups: List[List[int]] = []
-    for oid in sorted_ids:
-        if not groups or oid != groups[-1][-1] + 1:
-            groups.append([oid])
-        else:
-            groups[-1].append(oid)
-
-    for grp in groups:
-        buf.extend(f"{grp[0]} {len(grp)}\n".encode("ascii"))
-        for oid in grp:
-            # Classic PDF xref entry is strictly 20 bytes: 10-digit offset, sp, 5-digit gen, sp, 'n', ' ', '\n'
-            buf.extend(f"{offsets[oid]:010d} 00000 n \n".encode("ascii"))
-
-    info_line = f"/Info {m_info.group(1).decode('ascii')}\n" if m_info else ""
-    id_line = f"/ID {m_id.group(1).decode('latin1')}\n" if m_id else ""
-    trailer_str = (
-        "trailer\n<<\n"
-        f"/Size {next_obj_id}\n"
-        f"/Root {root_id} 0 R\n"
-        f"{info_line}"
-        f"/Prev {old_startxref}\n"
-        f"{id_line}"
-        ">>\n"
-        f"startxref\n{xref_offset}\n%%EOF\n"
-    )
-    buf.extend(trailer_str.encode("latin1"))
-    pdf_path.write_bytes(bytes(buf))
-
-
-# ---------------------------------------------------------------------------
-# 3-Pass Portrait A4 PDF Renderer (QPdfWriter + QPainter)
+# 3-Pass Portrait A4 PDF Renderer Fallback (QPdfWriter + QPainter)
 # ---------------------------------------------------------------------------
 
 def render_blocks_to_pdf(
@@ -1594,20 +419,14 @@ def render_blocks_to_pdf(
     footer_title: str,
     build_toc_links: bool = True,
 ) -> Tuple[int, List[OutlineNode]]:
-    """
-    Execute 3-pass layout + rendering and inject multi-level PDF /Outlines + TOC /Links.
-    Returns (total_pages, outline_roots).
-    """
     init_qt()
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
-    # Create temporary/target QPdfWriter at 150 DPI
     dpi = 150
-    w_px = int(round(PAGE_W_PT / 72.0 * dpi))  # ~1240 px
-    h_px = int(round(PAGE_H_PT / 72.0 * dpi))  # ~1754 px
+    w_px = int(round(PAGE_W_PT / 72.0 * dpi))
+    h_px = int(round(PAGE_H_PT / 72.0 * dpi))
     ml, mr, mt, mb = 72, 72, 76, 78
     cw = w_px - ml - mr
 
-    # Fonts
     f_cover_title = QFont("Microsoft YaHei", 24, QFont.Weight.Bold)
     f_cover_sub = QFont("Microsoft YaHei", 13)
     f_h1 = QFont("Microsoft YaHei", 17, QFont.Weight.Bold)
@@ -1641,8 +460,8 @@ def render_blocks_to_pdf(
     ) -> Tuple[int, int]:
         norm = str(rel_p).replace("\\", "/")
         if norm not in img_dim_cache:
-            fp = workspace / norm
-            if fp.exists():
+            fp, err = safe_workspace_relpath(workspace, norm)
+            if not err and fp is not None and fp.exists():
                 try:
                     with Image.open(fp) as im:
                         img_dim_cache[norm] = im.size
@@ -1735,9 +554,8 @@ def render_blocks_to_pdf(
             if y + needed_h > h_px - mb:
                 new_page()
 
-        for b_idx, blk in enumerate(active_blocks):
+        for blk in active_blocks:
             btype = blk["type"]
-
             if btype == "page_break":
                 if y > mt + 10:
                     new_page()
@@ -1748,7 +566,6 @@ def render_blocks_to_pdf(
                     new_page()
                 if not dry_run and painter is not None:
                     painter.save()
-                    # Top accent band
                     painter.fillRect(QRectF(ml, mt + 210, cw, 10), QColor("#14532D"))
                     painter.setFont(f_cover_title)
                     painter.setPen(QColor("#14532D"))
@@ -1784,7 +601,7 @@ def render_blocks_to_pdf(
                 if "anchor" in blk:
                     anchor_pos[blk["anchor"]] = (cur_page, float(mt))
                     outline_roots.append(OutlineNode(blk.get("outline_title", blk["title"]), cur_page, float(mt), 1))
-                y = h_px - mb  # Force page break after cover
+                y = h_px - mb
                 continue
 
             if btype == "toc_row":
@@ -1948,7 +765,6 @@ def render_blocks_to_pdf(
                         painter.restore()
                     y += ch_h + 12
                 else:
-                    # Multi-page card: paginate cleanly by line chunks without dropping any text
                     measured_lines = []
                     for txt, is_b, col in blk["lines"]:
                         font = f_bold if is_b else f_body
@@ -2040,8 +856,8 @@ def render_blocks_to_pdf(
                 if not dry_run and painter is not None:
                     painter.save()
                     ix = ml + (cw - dw) // 2
-                    fp = workspace / str(blk["file"]).replace("\\", "/")
-                    if fp.exists():
+                    fp, err = safe_workspace_relpath(workspace, str(blk["file"]))
+                    if not err and fp is not None and fp.exists():
                         qim = QImage(str(fp))
                         if not qim.isNull():
                             painter.drawImage(QRectF(ix, y, dw, dh), qim)
@@ -2066,10 +882,7 @@ def render_blocks_to_pdf(
                         for it in pair_items
                     ]
                     row_img_h = max(dims[0][1], dims[1][1])
-                    cap_hs = [
-                        measure_text_rect(f_small, it.get("caption", ""), col_w - 8)
-                        for it in pair_items
-                    ]
+                    cap_hs = [measure_text_rect(f_small, it.get("caption", ""), col_w - 8) for it in pair_items]
                     row_cap_h = max(cap_hs[0], cap_hs[1])
                     total_h = row_img_h + row_cap_h + 22
                     ensure_space(total_h)
@@ -2080,11 +893,10 @@ def render_blocks_to_pdf(
                             dw, dh = dims[col_i]
                             ix = col_x + (col_w - dw) // 2
                             iy = y + (row_img_h - dh) // 2
-                            # Subtle card border for visual alignment
                             painter.setPen(QPen(QColor("#E2E8F0"), 1))
                             painter.drawRect(QRectF(col_x, y, col_w, row_img_h + row_cap_h + 12))
-                            fp = workspace / str(it["file"]).replace("\\", "/")
-                            if fp.exists():
+                            fp, err = safe_workspace_relpath(workspace, str(it["file"]))
+                            if not err and fp is not None and fp.exists():
                                 qim = QImage(str(fp))
                                 if not qim.isNull():
                                     painter.drawImage(QRectF(ix, iy + 4, dw, dh), qim)
@@ -2106,11 +918,8 @@ def render_blocks_to_pdf(
 
         return cur_page, anchor_pos, outline_roots, toc_rects
 
-    # Pass 1: measure anchor page numbers & y coordinates
     _, anchors1, _, _ = run_pass(blocks, dry_run=True, toc_page_map={})
-    # Pass 2: stabilize TOC pagination + total page count
     total_pgs, anchors2, _, _ = run_pass(blocks, dry_run=True, toc_page_map=anchors1)
-    # Pass 3: real PDF render
     total_pgs, _, final_outlines, final_toc_links = run_pass(
         blocks,
         dry_run=False,
@@ -2120,177 +929,6 @@ def render_blocks_to_pdf(
     )
     inject_pdf_outlines_and_links(out_pdf, final_outlines, final_toc_links, float(w_px), float(h_px))
     return total_pgs, final_outlines
-
-
-def _add_running_headers_and_footers_fitz(doc: Any, header_title: str, skip_first_page: bool = False) -> None:
-    font_path = Path(r"C:\Windows\Fonts\msyh.ttc")
-    total = len(doc)
-    for idx in range(total):
-        if skip_first_page and idx == 0 and total > 1:
-            continue
-        page = doc[idx]
-        pw, ph = page.rect.width, page.rect.height
-        if font_path.exists():
-            page.insert_font(fontname="msyh", fontfile=str(font_path))
-            fname = "msyh"
-        else:
-            fname = "china-s"
-        page.insert_text(
-            fitz.Point(39.7, 24.0),
-            header_title[:56],
-            fontname=fname,
-            fontsize=8.0,
-            color=(0.45, 0.50, 0.57),
-        )
-        page.insert_text(
-            fitz.Point(pw - 105.0, ph - 19.0),
-            f"第 {idx + 1} / {total} 页",
-            fontname=fname,
-            fontsize=8.0,
-            color=(0.45, 0.50, 0.57),
-        )
-
-
-def _scan_toc_tokens_fitz(doc: Any) -> Dict[str, Tuple[int, float]]:
-    token_locations: Dict[str, Tuple[int, float]] = {}
-    anchor_re = re.compile(r"\[\[TOC:([^\]]+)\]\]")
-
-    for pno in range(len(doc)):
-        page = doc[pno]
-        text = page.get_text("text") or ""
-        for m in anchor_re.finditer(text):
-            tok = m.group(1)
-            if tok not in token_locations:
-                rects = page.search_for(f"[[TOC:{tok}]]")
-                y_pt = max(0.0, rects[0].y0 - 6.0) if rects else 34.0
-                token_locations[tok] = (pno + 1, y_pt)
-    return token_locations
-
-
-def _resolve_outline_destinations_fitz(
-    doc: Any,
-    outline_spec: Sequence[Dict[str, Any]],
-    token_locations: Optional[Dict[str, Tuple[int, float]]] = None,
-) -> List[List[Any]]:
-    if token_locations is None:
-        token_locations = _scan_toc_tokens_fitz(doc)
-
-    toc_entries: List[List[Any]] = []
-    last_page = 1
-    prev_lvl = 0
-    for item in outline_spec:
-        tok = str(item.get("token", ""))
-        lvl = int(item.get("level", 1))
-        if lvl > prev_lvl + 1:
-            lvl = prev_lvl + 1
-        if tok in token_locations:
-            pg, y_pt = token_locations[tok]
-            last_page = max(last_page, pg)
-        else:
-            pg, y_pt = last_page, 34.0
-            needle = str(item.get("match", "") or item.get("title", "")).strip()
-            if needle:
-                for pno in range(last_page - 1, len(doc)):
-                    rects = doc[pno].search_for(needle[:18])
-                    if rects:
-                        pg = pno + 1
-                        y_pt = max(0.0, rects[0].y0 - 6.0)
-                        last_page = pg
-                        break
-        toc_entries.append([lvl, str(item["title"]), pg, float(y_pt)])
-        prev_lvl = lvl
-    return toc_entries
-
-
-def render_html_to_pdf_via_browser(
-    out_pdf: Path,
-    html_str: str,
-    outline_spec: Sequence[Dict[str, Any]],
-    header_title: str,
-    meta_dir: Path,
-    author: str = "ppt-to-starnote-notes",
-    has_cover: bool = False,
-    out_token_pages: Optional[Dict[str, int]] = None,
-) -> Tuple[int, int]:
-    """Render styled HTML via headless Chrome/Edge and stamp PyMuPDF native /Outlines + headers/footers."""
-    browser = find_headless_browser()
-    if browser is None:
-        raise RuntimeError("未找到 Chrome 或 Edge 无头浏览器。")
-    if fitz is None:
-        raise RuntimeError("当前 Python 环境缺少 PyMuPDF (fitz)。")
-
-    out_pdf.parent.mkdir(parents=True, exist_ok=True)
-    meta_dir.mkdir(parents=True, exist_ok=True)
-    tmp_html = meta_dir / f"_pdf_src_{safe_filename(out_pdf.stem)}.html"
-    tmp_raw = meta_dir / f"_pdf_raw_{safe_filename(out_pdf.stem)}.pdf"
-    tmp_html.write_text(html_str, encoding="utf-8")
-    if tmp_raw.exists():
-        tmp_raw.unlink()
-
-    cmd = [
-        str(browser),
-        "--headless=new",
-        "--disable-gpu",
-        "--no-pdf-header-footer",
-        "--run-all-compositor-stages-before-draw",
-        "--virtual-time-budget=25000",
-        f"--print-to-pdf={tmp_raw}",
-        tmp_html.resolve().as_uri(),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
-    if res.returncode != 0 or not tmp_raw.exists():
-        raise RuntimeError(f"无头浏览器导出 PDF 失败 (code={res.returncode}): {res.stderr[:400]}")
-
-    doc = fitz.open(str(tmp_raw))
-    token_locations = _scan_toc_tokens_fitz(doc)
-    token_pages = {k: v[0] for k, v in token_locations.items()}
-
-    if "[[PG:" in html_str:
-        doc.close()
-        html_pass2 = re.sub(
-            r"\[\[PG:([^\]]+)\]\]",
-            lambda m: str(token_pages.get(m.group(1), "?")),
-            html_str,
-        )
-        tmp_html.write_text(html_pass2, encoding="utf-8")
-        if tmp_raw.exists():
-            tmp_raw.unlink()
-        res2 = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
-        if res2.returncode != 0 or not tmp_raw.exists():
-            raise RuntimeError(f"无头浏览器二次导出 PDF 失败 (code={res2.returncode}): {res2.stderr[:400]}")
-        doc = fitz.open(str(tmp_raw))
-        token_locations = _scan_toc_tokens_fitz(doc)
-        token_pages = {k: v[0] for k, v in token_locations.items()}
-
-    if out_token_pages is not None:
-        out_token_pages.update(token_pages)
-
-    toc_entries = _resolve_outline_destinations_fitz(doc, outline_spec, token_locations=token_locations)
-    _add_running_headers_and_footers_fitz(doc, header_title, skip_first_page=has_cover)
-    if toc_entries:
-        doc.set_toc(toc_entries)
-    doc.set_metadata({
-        "title": header_title,
-        "author": author,
-        "subject": "StarNote 精选复习笔记（重点高亮 · 教练合一 · 原生书签大纲）",
-    })
-    doc.xref_set_key(doc.pdf_catalog(), "PageMode", "/UseOutlines")
-    try:
-        doc.subset_fonts()
-    except Exception:
-        pass
-    doc.save(str(out_pdf), deflate=True, garbage=3)
-    total_pages = len(doc)
-    max_depth = max((int(e[0]) for e in toc_entries), default=0)
-    doc.close()
-
-    for tmp_f in (tmp_raw, tmp_html):
-        try:
-            if tmp_f.exists():
-                tmp_f.unlink()
-        except Exception:
-            pass
-    return total_pages, max_depth
 
 
 def build_cheatsheet_pdf_html(
@@ -2354,17 +992,19 @@ def build_cheatsheet_pdf_html(
         t_rows = [[x.get("chapter", ""), x.get("term", ""), x.get("abbr", ""), x.get("meaning", "")] for x in summaries["terms"]]
         sections_html.append(f'<section class="{_sec_cls()}">{anc("cs-terms")}<h1 class="ch-title">四、核心术语速记表</h1>{r_tbl(["章节", "术语", "缩写", "精确释义"], t_rows)}</section>')
 
-    full_html = (
-        web_mod.TEMPLATE_HTML
-        .replace("<!--__BODY_CLASS__-->", ' class="pdf-export"')
-        .replace("<!--__PAGE_TITLE__-->", esc(title))
-        .replace("<!--__BRAND_TEXT__-->", esc(course_name))
-        .replace("<!--__QUIZ_BTNS__-->", "")
-        .replace("<!--__CORE_BANNER_TEXT__-->", "")
-        .replace("<!--__TOC_NAV__-->", "")
-        .replace("<!--__MAIN_CONTENT__-->", "\n".join(sections_html))
-        .replace("__STORE_KEY_JS__", '"cs"')
-        .replace("__CHK_KEY_JS__", '"cs_chk"')
+    full_html = substitute_template(
+        web_mod.TEMPLATE_HTML,
+        {
+            "<!--__BODY_CLASS__-->": ' class="pdf-export"',
+            "<!--__PAGE_TITLE__-->": esc(title),
+            "<!--__BRAND_TEXT__-->": esc(course_name),
+            "<!--__QUIZ_BTNS__-->": "",
+            "<!--__CORE_BANNER_TEXT__-->": "",
+            "<!--__TOC_NAV__-->": "",
+            "<!--__MAIN_CONTENT__-->": "\n".join(sections_html),
+            "__STORE_KEY_JS__": '"cs"',
+            "__CHK_KEY_JS__": '"cs_chk"',
+        },
     )
     return full_html, outline_spec
 
@@ -2372,8 +1012,8 @@ def build_cheatsheet_pdf_html(
 def _probe_image_ratio(workspace: Optional[Path], rel_file: str) -> float:
     if workspace is None or not rel_file:
         return 1.5
-    fp = workspace / str(rel_file).replace("\\", "/")
-    if not fp.exists():
+    fp, err = safe_workspace_relpath(workspace, rel_file)
+    if err or fp is None or not fp.exists():
         return 1.5
     try:
         with Image.open(fp) as im:
@@ -2441,20 +1081,10 @@ def build_study_blocks(
                     "indent": 1,
                 })
         if has_globals:
-            blocks.append({
-                "type": "toc_row",
-                "label": "全书核心汇总",
-                "target_anchor": "global_summary",
-                "indent": 0,
-            })
+            blocks.append({"type": "toc_row", "label": "全书核心汇总", "target_anchor": "global_summary", "indent": 0})
         if has_appendix:
             app_title = str((appendix or {}).get("title") or "复习大纲考前速查专题")
-            blocks.append({
-                "type": "toc_row",
-                "label": f"★ {app_title}",
-                "target_anchor": "syllabus_appendix",
-                "indent": 0,
-            })
+            blocks.append({"type": "toc_row", "label": f"★ {app_title}", "target_anchor": "syllabus_appendix", "indent": 0})
 
     for idx_ch, ch in enumerate(chapters):
         ch_num = ch["chapter_num"]
@@ -2480,12 +1110,7 @@ def build_study_blocks(
                 sc_lines.append((f"一般考点：{'；'.join(sc['exam'])}", False, "#475569"))
             if sc.get("named"):
                 sc_lines.append((f"点名习题 / 实验 / 图表：{' ｜ '.join(sc['named'])}", True, "#B45309"))
-            blocks.append({
-                "type": "card",
-                "bg": "#FFFBEB",
-                "accent": "#D97706",
-                "lines": sc_lines,
-            })
+            blocks.append({"type": "card", "bg": "#FFFBEB", "accent": "#D97706", "lines": sc_lines})
 
         if include_audit_tables and not has_sc:
             if ch.get("knowledge_framework"):
@@ -2522,6 +1147,9 @@ def build_study_blocks(
             accent_hex: str,
             title_hex: str,
         ) -> None:
+            if ex.get("ref_only"):
+                _append_qt_exercise_refs([ex], "大纲点名 · 书本自查题（原题见教材，自行翻书）")
+                return
             q_num = str(ex.get("number") or default_num)
             syl_tag = " [★ 大纲点名]" if ex.get("syllabus_named") else ""
             q_lines: List[Tuple[str, bool, str]] = [
@@ -2593,7 +1221,6 @@ def build_study_blocks(
                     "is_core": kp_core,
                     "skip_outline": outline_depth == "2",
                 })
-                # Group images by normalized `after` anchor for Qt fallback
                 qt_img_buckets: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
                 for oimg in kp.get("original_images", []) or []:
                     if not isinstance(oimg, dict) or is_dir_or_cover_slide(oimg):
@@ -2795,13 +1422,7 @@ def build_study_blocks(
             blocks.append({"type": "table", "headers": ["课件来源", "主题", "对应章节", "状态"], "rows": rows})
 
     if has_globals:
-        blocks.append({
-            "type": "h1",
-            "text": "全书核心汇总",
-            "anchor": "global_summary",
-            "outline_title": "全书核心汇总",
-            "page_break": True,
-        })
+        blocks.append({"type": "h1", "text": "全书核心汇总", "anchor": "global_summary", "outline_title": "全书核心汇总", "page_break": True})
         if summaries["terms"]:
             blocks.append({"type": "h2", "text": "核心术语汇总", "anchor": "g_terms", "outline_title": "核心术语汇总"})
             t_rows = [[x.get("chapter", ""), x.get("term", ""), x.get("abbr", ""), x.get("meaning", "")] for x in summaries["terms"]]
@@ -2829,23 +1450,11 @@ def build_study_blocks(
     if has_appendix:
         app = appendix or {}
         app_title = str(app.get("title") or "复习大纲考前速查专题")
-        blocks.append({
-            "type": "h1",
-            "text": f"★ {app_title}",
-            "anchor": "syllabus_appendix",
-            "outline_title": f"★ {app_title}",
-            "page_break": True,
-        })
+        blocks.append({"type": "h1", "text": f"★ {app_title}", "anchor": "syllabus_appendix", "outline_title": f"★ {app_title}", "page_break": True})
         if app.get("intro"):
             blocks.append({"type": "para", "text": str(app["intro"]), "color": "#334155"})
         if app.get("syllabus_outline"):
-            blocks.append({
-                "type": "h2",
-                "text": "复习大纲正文与索引",
-                "anchor": "app_syllabus",
-                "outline_title": "★ 复习大纲正文与索引",
-                "is_core": True,
-            })
+            blocks.append({"type": "h2", "text": "复习大纲正文与索引", "anchor": "app_syllabus", "outline_title": "★ 复习大纲正文与索引", "is_core": True})
             for ch_idx_s, ch_grp in enumerate(app["syllabus_outline"], 1):
                 if not isinstance(ch_grp, dict):
                     continue
@@ -2870,62 +1479,28 @@ def build_study_blocks(
                         for t in (it.get("targets") or [])
                         if isinstance(t, dict) and (t.get("label") or t.get("ref"))
                     ) or "—"
-                    s_rows.append([
-                        str(it.get("num", "") or ""),
-                        strip_rich_markup(it.get("text", "") or ""),
-                        tgts,
-                    ])
+                    s_rows.append([str(it.get("num", "") or ""), strip_rich_markup(it.get("text", "") or ""), tgts])
                 if s_rows:
                     blocks.append({"type": "table", "headers": ["序号", "大纲考点内容", "关联章节 / 知识点"], "rows": s_rows})
         if app.get("checklist"):
-            blocks.append({
-                "type": "h2",
-                "text": "考前点名习题与实验打卡表",
-                "anchor": "app_checklist",
-                "outline_title": "★ 考前点名习题打卡表",
-                "is_core": True,
-            })
+            blocks.append({"type": "h2", "text": "考前点名习题与实验打卡表", "anchor": "app_checklist", "outline_title": "★ 考前点名习题打卡表", "is_core": True})
             c_rows = [
-                [
-                    "□",
-                    x.get("chapter", ""),
-                    x.get("item", x.get("label", "")),
-                    x.get("points", x.get("desc", "")),
-                    x.get("target_sec", ""),
-                ]
+                ["□", x.get("chapter", ""), x.get("item", x.get("label", "")), x.get("points", x.get("desc", "")), x.get("target_sec", "")]
                 for x in app["checklist"]
                 if isinstance(x, dict)
             ]
             blocks.append({"type": "table", "headers": ["打卡", "章节", "点名习题 / 实验 / 图表", "核心考点与答题关键", "小节"], "rows": c_rows})
         if app.get("comparisons"):
-            blocks.append({
-                "type": "h2",
-                "text": "横向归纳比较详解",
-                "anchor": "app_comparisons",
-                "outline_title": "★ 横向归纳比较",
-                "is_core": True,
-            })
+            blocks.append({"type": "h2", "text": "横向归纳比较详解", "anchor": "app_comparisons", "outline_title": "★ 横向归纳比较", "is_core": True})
             for c_idx, comp in enumerate(app["comparisons"], 1):
                 if not isinstance(comp, dict):
                     continue
                 ctitle = str(comp.get("title") or f"横向对比 {c_idx}")
-                blocks.append({
-                    "type": "h3",
-                    "text": ctitle,
-                    "anchor": f"app_cmp_{c_idx}",
-                    "outline_title": ctitle,
-                    "is_core": True,
-                })
+                blocks.append({"type": "h3", "text": ctitle, "anchor": f"app_cmp_{c_idx}", "outline_title": ctitle, "is_core": True})
                 if comp.get("headers"):
                     blocks.append({"type": "table", "headers": comp["headers"], "rows": comp.get("rows", [])})
         if app.get("commands"):
-            blocks.append({
-                "type": "h2",
-                "text": "核心命令 / 工具速查",
-                "anchor": "app_commands",
-                "outline_title": "★ 核心命令速查",
-                "is_core": True,
-            })
+            blocks.append({"type": "h2", "text": "核心命令 / 工具速查", "anchor": "app_commands", "outline_title": "★ 核心命令速查", "is_core": True})
             cmds = app["commands"]
             if isinstance(cmds, dict) and cmds.get("headers"):
                 blocks.append({"type": "table", "headers": cmds["headers"], "rows": cmds.get("rows", [])})
@@ -2937,13 +1512,7 @@ def build_study_blocks(
                 ]
                 blocks.append({"type": "table", "headers": ["类别", "命令 / 工具", "常用法与考点说明"], "rows": cmd_rows})
         if app.get("terms"):
-            blocks.append({
-                "type": "h2",
-                "text": "必知核心术语速记",
-                "anchor": "app_terms",
-                "outline_title": "★ 必知术语速记",
-                "is_core": True,
-            })
+            blocks.append({"type": "h2", "text": "必知核心术语速记", "anchor": "app_terms", "outline_title": "★ 必知术语速记", "is_core": True})
             t_rows = [
                 [t.get("term", ""), t.get("full_name", t.get("abbr", "")), t.get("meaning", t.get("desc", ""))]
                 for t in app["terms"]
@@ -3046,51 +1615,6 @@ def _count_bookmarks_recursive(
     return len(items), max_depth, items
 
 
-def verify_docx_file(docx_path: Path) -> List[str]:
-    errs: List[str] = []
-    if not docx_path.exists():
-        return [f"{docx_path.name}: 文件不存在"]
-    with zipfile.ZipFile(docx_path, "r") as zf:
-        names = set(zf.namelist())
-        for name in names:
-            if name.endswith((".xml", ".rels")):
-                try:
-                    ET.fromstring(zf.read(name))
-                except Exception as exc:
-                    errs.append(f"{docx_path.name} -> {name} XML解析错误: {exc}")
-
-        if "word/_rels/document.xml.rels" in names and "word/document.xml" in names:
-            rels_root = ET.fromstring(zf.read("word/_rels/document.xml.rels"))
-            rel_targets = {
-                el.attrib.get("Id"): el.attrib.get("Target")
-                for el in rels_root
-            }
-            doc_bytes = zf.read("word/document.xml")
-            doc_root = ET.fromstring(doc_bytes)
-            r_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
-            wp_ns = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}docPr"
-            docpr_ids = set()
-            for el in doc_root.iter():
-                if el.tag == wp_ns:
-                    did = el.attrib.get("id")
-                    if did in docpr_ids:
-                        errs.append(f"{docx_path.name}: 存在重复 wp:docPr id={did}")
-                    docpr_ids.add(did)
-                emb = el.attrib.get(r_ns)
-                if emb:
-                    tgt = rel_targets.get(emb)
-                    if not tgt or f"word/{tgt}" not in names:
-                        errs.append(f"{docx_path.name}: r:embed={emb} 指向缺失媒体 {tgt}")
-
-            # Forbidden token check on extracted XML text
-            plain_text = "".join(doc_root.itertext())
-            for label, pat in FORBIDDEN_TEXT_PATTERNS:
-                m = pat.search(plain_text)
-                if m:
-                    errs.append(f"{docx_path.name}: 正文命中禁用模式 [{label}]")
-    return errs
-
-
 def verify_pdf_file(
     pdf_path: Path,
     expect_toc_links: bool = False,
@@ -3139,16 +1663,7 @@ def verify_pdf_file(
                 rows = (len(sample_pages) + 1) // 2
                 canvas = Image.new("RGB", (cols * cell_w + 48, rows * (cell_h + 36) + 32), (241, 245, 249))
                 draw = ImageDraw.Draw(canvas)
-                label_font: Any = None
-                for fp_font in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"):
-                    if os.path.exists(fp_font):
-                        try:
-                            label_font = ImageFont.truetype(fp_font, 14)
-                            break
-                        except Exception:
-                            pass
-                if label_font is None:
-                    label_font = ImageFont.load_default()
+                label_font = load_pil_font(14, prefer_bold=False)
                 for i, p_idx in enumerate(sample_pages):
                     pg = doc[p_idx]
                     sc = cell_w / max(1.0, pg.rect.width)
@@ -3184,7 +1699,7 @@ def verify_pdf_file(
         pg_count = doc_qt.pageCount()
         bm_model = QPdfBookmarkModel()
         bm_model.setDocument(doc_qt)
-        total_bm, max_depth, bm_list = _count_bookmarks_recursive(bm_model)
+        total_bm, max_depth, _ = _count_bookmarks_recursive(bm_model)
         if total_bm == 0:
             errs.append(f"{pdf_path.name}: QPdfBookmarkModel 未读出任何原生目录大纲（0条）")
         elif max_depth < min_outline_depth:
@@ -3201,17 +1716,7 @@ def verify_pdf_file(
 
 
 def update_compiled_state(meta_dir: Path, compiled_info: Dict[str, Any]) -> None:
-    sf = meta_dir / "build_state.json"
-    state: Dict[str, Any] = {"updated_at": now_iso(), "prep": {}, "validation": {}, "compiled": {}}
-    if sf.exists():
-        try:
-            state = json.loads(sf.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    state.setdefault("compiled", {}).update(compiled_info)
-    state["updated_at"] = now_iso()
-    meta_dir.mkdir(parents=True, exist_ok=True)
-    sf.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    update_build_state_section(meta_dir, "compiled", compiled_info)
 
 
 def _load_web_exporter():
@@ -3219,12 +1724,12 @@ def _load_web_exporter():
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
     import web_exporter  # type: ignore
+
     return web_exporter
 
 
 def _resolve_pdf_engine(requested: str, want_print_toc: bool) -> str:
     if want_print_toc and requested == "auto":
-        # Legacy printed TOC with clickable /Link annotations is handled by Qt engine when available
         if _PYSIDE6_IMPORT_ERR is None:
             return "qt"
     if requested == "qt":
@@ -3367,7 +1872,7 @@ def main() -> int:
                 ch.get("ppt_range", ""), include_audit_tables=want_audit,
             )
             verify_targets_docx.append(dp)
-            compiled_records[f"preview_{ch_tag}_docx"] = dp.relative_to(workspace).as_posix() if dp.is_relative_to(workspace) else str(dp)
+            compiled_records[f"preview_{ch_tag}_docx"] = rel_to_workspace(dp, workspace)
         if not args.no_pdf:
             pp = meta_dir / f"preview_{ch_tag}.pdf"
             pgs, max_d = _compile_study_pdf(
@@ -3416,7 +1921,7 @@ def main() -> int:
             cs_pdf = workspace / f"{cfg['course_name']}考前速查小册子.pdf"
             if pdf_engine == "html":
                 cs_html, cs_spec = build_cheatsheet_pdf_html(chapters, summaries, cfg["course_name"], include_cover=want_cover)
-                cs_pgs, cs_d = render_html_to_pdf_via_browser(
+                cs_pgs, _ = render_html_to_pdf_via_browser(
                     cs_pdf, cs_html, cs_spec, f"{cfg['course_name']}考前速查小册子", meta_dir, author=cfg["author"], has_cover=want_cover
                 )
                 verify_targets_pdf.append((cs_pdf, False, 1, None))
@@ -3439,8 +1944,8 @@ def main() -> int:
                     f"{cfg['course_name']} {format_chapter_heading(ch['chapter_num'], ch['chapter_title'])}",
                     ch.get("ppt_range", ""), include_globals=False, include_appendix=False, sheet_out=None,
                 )
-                split_paths.append(sp_pdf.relative_to(workspace).as_posix())
-                print(f"[SPLIT] 已生成：{sp_pdf.relative_to(workspace).as_posix()}（{sp_pgs} 页）")
+                split_paths.append(rel_to_workspace(sp_pdf, workspace))
+                print(f"[SPLIT] 已生成：{rel_to_workspace(sp_pdf, workspace)}（{sp_pgs} 页）")
             compiled_records["split_chapters"] = split_paths
 
         if args.web:

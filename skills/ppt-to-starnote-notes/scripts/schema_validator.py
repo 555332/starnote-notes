@@ -2,26 +2,25 @@
 # -*- coding: utf-8 -*-
 """
 Generalized schema, image integrity, slide traceability, exercise quality, and
-controlled-inline-emphasis validator for ppt-to-starnote-notes (v4).
+controlled-inline-emphasis validator for ppt-to-starnote-notes (v4.5).
 
-Key v4 features:
-- Allows controlled inline emphasis (**bold**, ++underline++, ==red highlight==)
-  while still blocking block Markdown (###, ```, |---|), backticks outside code blocks,
-  and lazy placeholder words (见PPT, 同上, ……略, 略。).
-- Default --image-mode curated: verifies every referenced original/aux/exercise figure
-  exists and is valid without forcing 100% full-slide screenshot dumping; pass
-  --image-mode all to retain legacy v2 full-slide manifest coverage checks.
-- Validates both inline exercises (kp.exercises, following teaching rhythm) and
-  end-of-chapter exercises (chapter.exercises with optional related_kp cross-links),
-  enforcing non-empty explanations and figure integrity.
-- Validates optional slide-number coverage when total_slides + source_slides are provided.
+Key v4.5 improvements:
+- Shares rich-text protection/statistics/schema constants via `scripts/_core/`.
+- Protects `++obj.val`, `ptr->cnt++`, `++i++`, `a==b`, `2**3` and uses whitelist-only
+  HTML tag stripping so `x < 10 且 y > 5` and `vector<int>` survive intact.
+- Refines forbidden patterns: no false positives on `# include`, `战略。/方略。/缩略。`,
+  or `uncertainties`/`exercise_refs` notes; catches lazy `// 略。` / `// 见PPT` inside `code`.
+- Counts `fields`/`examples`/`pitfalls` as valid KP body content; guards non-dict top-level
+  JSON and bool `total_slides`; enforces traceability even when `source_slides` is omitted.
+- Rejects absolute and `..` traversal image paths; validates `course_config.json` and
+  `syllabus_outline` target refs in `--all`; resolves `related_kp` globally across chapters.
+- Checks `exercise.exam_level` & origin tags; writes `build_state.json` atomically.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-import datetime as dt
 import json
 import re
 import sys
@@ -30,231 +29,63 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
-if sys.platform == "win32":
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
-REQUIRED_TOP_KEYS = (
-    "chapter_num",
-    "chapter_title",
-    "ppt_range",
-    "sections",
-    "terms",
-    "formulas",
-    "comparisons",
-    "uncertainties",
+from _core.rich_text import (  # noqa: E402,F401
+    _RE_CHAPTER_PREFIX_WARN,
+    _RE_EMPH_BOLD,
+    _RE_EMPH_RED,
+    _RE_EMPH_UL,
+    _RE_WHITELIST_HTML_TAG,
+    _protect_code_plus_tokens,
+    _restore_code_plus_tokens,
+    collect_emphasis_stats,
+)
+from _core.schema_spec import (  # noqa: E402,F401
+    BOILERPLATE_WARNING_PATTERNS,
+    CODE_FORBIDDEN_PATTERNS,
+    EXERCISE_ORIGIN_TAG_RE,
+    FORBIDDEN_PATTERNS,
+    KP_BODY_FIELDS,
+    LAZY_FORBIDDEN_PATTERNS,
+    MARKDOWN_FORBIDDEN_PATTERNS,
+    NON_CHAPTER_JSON_NAMES,
+    OPTIONAL_LIST_TOP_KEYS,
+    REQUIRED_TOP_KEYS,
+    VALID_CALLOUT_STYLES,
+    VALID_EXAM_LEVELS,
+)
+from _core.state_io import (  # noqa: E402,F401
+    natural_sort_key,
+    now_iso,
+    safe_workspace_relpath,
+    setup_win32_utf8_stdio,
+    update_build_state_section,
 )
 
-OPTIONAL_LIST_TOP_KEYS = (
-    "learning_objectives",
-    "key_points_and_pitfalls",
-    "coverage_table",
-    "image_table",
-    "aux_table",
-    "protocols",
-    "mechanisms",
-    "exercises",
-    "mock_exercises",
-    "exercise_refs",
-)
-
-VALID_EXAM_LEVELS = ("", "core", "exam")
-VALID_CALLOUT_STYLES = ("exam", "tip", "warn", "note")
-
-_RE_EMPH_RED = re.compile(r"(?<!=)==(?!\s)((?:(?!==)[^\n])+?)(?<!\s)==(?!=)")
-_RE_EMPH_UL = re.compile(r"(?<!\+)\+\+(?!\s|\+)((?:(?!\+\+)[^\n])+?)(?<!\s)\+\+(?!\+)")
-_RE_EMPH_BOLD = re.compile(r"(?<!\*)\*\*(?!\s)((?:(?!\*\*)[^\n])+?)(?<!\s)\*\*(?!\*)")
-_RE_EMPH_TAGS = re.compile(r"<[^>]+>")
-
-_RE_CODE_LANG_PLUS = re.compile(
-    r"(?<![A-Za-z0-9_])(?:dev-c|vc|clang|notepad|c|g)\+\+(?!\+)",
-    re.IGNORECASE,
-)
-_RE_PLUS_PAIR = re.compile(r"(?<!\+)\+\+(?!\+)")
-_RE_POSTFIX_IDENT = re.compile(r"(?<![A-Za-z0-9_+])([A-Za-z_][A-Za-z0-9_]*)$")
-_RE_POSTFIX_AFTER = re.compile(r"^(?:\s|$|[，。、；：！？,.;:!?）)\]》」<*]|&quot;|&#x27;|&lt;|&gt;)")
-_RE_PREFIX_AFTER = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\s|$|[，。、；：！？,.;:!?）)\]》」<*]|&quot;|&#x27;|&lt;|&gt;)")
-_RE_UPPER_ACRONYM = re.compile(r"[A-Z]{2,}")
-_RE_INC_PAIR_SEP = re.compile(r"^\s*(?:与|和|及|跟|或|vs\.?|/|、|,|，|\s)\s*$", re.IGNORECASE)
-_RE_CHAPTER_PREFIX_WARN = re.compile(r"^\s*(?:第\s*[0-9一二三四五六七八九十百零两]+\s*章|Chapter\s*\d+)\b", re.IGNORECASE)
+setup_win32_utf8_stdio()
 
 
-def _is_plausible_inc_var(ident: str) -> bool:
-    return bool(ident) and not _RE_UPPER_ACRONYM.search(ident)
-
-
-def _protect_code_plus_tokens(s: str) -> Tuple[str, List[str]]:
-    tokens: List[str] = []
-
-    def _stash(val: str) -> str:
-        idx = len(tokens)
-        tokens.append(val)
-        return f"\uE000P{idx}\uE001"
-
-    def _sub_lang_plus(m: re.Match[str]) -> str:
-        start, end = m.start(), m.end()
-        if start >= 2 and s[start - 2 : start] == "++" and (start == 2 or s[start - 3] != "+"):
-            nl = s.find("\n", end)
-            rest_line = s[end : (nl if nl != -1 else len(s))]
-            if re.match(r"^[，。、；：！？,.;:!?）)\]》」]\s*\+\+\S", rest_line):
-                return m.group(0)
-            if not re.match(r"^(?!\s*\+\+)(?:(?!\+\+)[^\n])*?(?<!\s)\+\+(?!\+)", rest_line):
-                return m.group(0)
-        return _stash(m.group(0))
-
-    s = _RE_CODE_LANG_PLUS.sub(_sub_lang_plus, s)
-
-    out_lines: List[str] = []
-    for line in s.split("\n"):
-        if "++" not in line:
-            out_lines.append(line)
-            continue
-        matches = list(_RE_PLUS_PAIR.finditer(line))
-        if not matches:
-            out_lines.append(line)
-            continue
-
-        def _postfix_ident(pos: int, end: int) -> Optional[str]:
-            if not _RE_POSTFIX_AFTER.match(line[end:]):
-                return None
-            m_id = _RE_POSTFIX_IDENT.search(line[:pos])
-            if not m_id:
-                return None
-            ident = m_id.group(1)
-            return ident if _is_plausible_inc_var(ident) else None
-
-        def _has_unambiguous_close(after_idx: int, pre_end_in_line: int) -> bool:
-            for k in range(after_idx + 1, len(matches)):
-                mp, me = matches[k].start(), matches[k].end()
-                if mp > 0 and not line[mp - 1].isspace():
-                    post_id = _postfix_ident(mp, me)
-                    if not post_id:
-                        return True
-                    mid = line[pre_end_in_line : mp - len(post_id)]
-                    if not _RE_INC_PAIR_SEP.match(mid):
-                        return True
-            return False
-
-        def _has_any_close(after_idx: int) -> bool:
-            for k in range(after_idx + 1, len(matches)):
-                mp = matches[k].start()
-                if mp > 0 and not line[mp - 1].isspace():
-                    return True
-            return False
-
-        buf: List[str] = []
-        last = 0
-        in_ul = False
-        for idx_m, m in enumerate(matches):
-            pos, end = m.start(), m.end()
-            before = line[:pos]
-            after = line[end:]
-            if in_ul:
-                if pos > 0 and not line[pos - 1].isspace():
-                    in_ul = False
-                continue
-            if _postfix_ident(pos, end):
-                buf.append(line[last:pos])
-                buf.append(_stash("++"))
-                last = end
-                continue
-            is_pre_ctx = (pos == 0) or not (before[-1].isalnum() or before[-1] in "_+")
-            m_pre = _RE_PREFIX_AFTER.match(after) if is_pre_ctx else None
-            if m_pre and _is_plausible_inc_var(m_pre.group(1)) and not _has_unambiguous_close(idx_m, end + len(m_pre.group(1))):
-                buf.append(line[last:pos])
-                buf.append(_stash("++"))
-                last = end
-                continue
-            if after and not after[0].isspace() and _has_any_close(idx_m):
-                in_ul = True
-        buf.append(line[last:])
-        out_lines.append("".join(buf))
-    return "\n".join(out_lines), tokens
-
-
-def _restore_code_plus_tokens(s: str, tokens: List[str]) -> str:
-    for idx, tok in enumerate(tokens):
-        s = s.replace(f"\uE000P{idx}\uE001", tok)
-    return s
-
-
-def collect_emphasis_stats(
+def scan_strings(
     obj: Any,
-    bold_counter: Counter[str],
-    ul_counter: Counter[str],
-    red_counter: Counter[str],
-) -> int:
-    """Recursively collect emphasis phrase counts and non-whitespace plain char count, skipping code/file."""
-    if isinstance(obj, str):
-        s = _RE_EMPH_TAGS.sub("", obj)
-        s_prot, plus_tokens = _protect_code_plus_tokens(s)
-        for m in _RE_EMPH_BOLD.finditer(s_prot):
-            phrase = _restore_code_plus_tokens(m.group(1), plus_tokens).strip()
-            if phrase:
-                bold_counter[phrase] += 1
-        for m in _RE_EMPH_UL.finditer(s_prot):
-            phrase = _restore_code_plus_tokens(m.group(1), plus_tokens).strip()
-            if phrase:
-                ul_counter[phrase] += 1
-        for m in _RE_EMPH_RED.finditer(s_prot):
-            phrase = _restore_code_plus_tokens(m.group(1), plus_tokens).strip()
-            if phrase:
-                red_counter[phrase] += 1
-        plain = s_prot
-        for _ in range(3):
-            np_s = _RE_EMPH_RED.sub(r"\1", plain)
-            np_s = _RE_EMPH_UL.sub(r"\1", np_s)
-            np_s = _RE_EMPH_BOLD.sub(r"\1", np_s)
-            if np_s == plain:
-                break
-            plain = np_s
-        plain = _restore_code_plus_tokens(plain, plus_tokens)
-        return len(re.sub(r"\s+", "", plain))
-    if isinstance(obj, list):
-        return sum(collect_emphasis_stats(x, bold_counter, ul_counter, red_counter) for x in obj)
-    if isinstance(obj, dict):
-        total = 0
-        for k, v in obj.items():
-            if k == "file" or (k == "code" and isinstance(v, str)):
-                continue
-            total += collect_emphasis_stats(v, bold_counter, ul_counter, red_counter)
-        return total
-    return 0
-
-FORBIDDEN_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
-    ("Markdown标题前缀 (###/##/#)", re.compile(r"(?:^|\n)\s*#{1,6}\s+")),
-    ("Markdown代码围栏 (```)", re.compile(r"```")),
-    ("Markdown表格分隔线 (|---|)", re.compile(r"\|\s*:?-{2,}:?\s*\|")),
-    ("Markdown行内反引号 (`...`)", re.compile(r"`[^`\n]+`")),
-    ("偷懒占位词 (见PPT/详见PPT/见原课件)", re.compile(r"(?:详见|见)\s*(?:原)?(?:PPT|课件|幻灯片)")),
-    ("偷懒占位词 (同上)", re.compile(r"(?:^|[，。；：\s])同上(?:$|[，。；：\s])")),
-    ("偷懒省略号 (……略 / ...略)", re.compile(r"(?:…{2,}|\.{3,})\s*略")),
-    ("独立偷懒词 (略。)", re.compile(r"(?<![策省忽简粗大概])略[。．.]")),
-    ("尾部独立偷懒词 (略)", re.compile(r"(?:^|[，、；：\s])(?<![策省忽简粗大概])略\s*$")),
-]
-
-BOILERPLATE_WARNING_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
-    ("套话标记 (【图表 / 图示文字化】)", re.compile(r"【\s*(?:图表\s*/\s*图示|图表|图示)文字化\s*】")),
-    ("套话标记 (【与前后知识联系】)", re.compile(r"【\s*与前后知识联系\s*】")),
-]
-
-
-def now_iso() -> str:
-    return dt.datetime.now().isoformat(timespec="seconds")
-
-
-def natural_sort_key(text: str) -> List[Any]:
-    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", text)]
-
-
-def scan_strings(obj: Any, path: str, errors: List[str], warnings: List[str], in_code: bool = False) -> None:
+    path: str,
+    errors: List[str],
+    warnings: List[str],
+    in_code: bool = False,
+    in_ref_or_note: bool = False,
+) -> None:
     if isinstance(obj, str):
         if in_code:
+            for label, pat in CODE_FORBIDDEN_PATTERNS:
+                m = pat.search(obj)
+                if m:
+                    snippet = obj[max(0, m.start() - 12) : min(len(obj), m.end() + 18)].replace("\n", " ")
+                    errors.append(f"{path}: 命中禁用模式 [{label}] -> ...{snippet}...")
             return
-        for label, pat in FORBIDDEN_PATTERNS:
+        patterns_to_check = MARKDOWN_FORBIDDEN_PATTERNS if in_ref_or_note else FORBIDDEN_PATTERNS
+        for label, pat in patterns_to_check:
             m = pat.search(obj)
             if m:
                 snippet = obj[max(0, m.start() - 12) : min(len(obj), m.end() + 18)].replace("\n", " ")
@@ -266,18 +97,23 @@ def scan_strings(obj: Any, path: str, errors: List[str], warnings: List[str], in
                 warnings.append(f"{path}: 建议去除套话 [{label}] -> ...{snippet}...")
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
-            scan_strings(item, f"{path}[{idx}]", errors, warnings, in_code=in_code)
+            scan_strings(item, f"{path}[{idx}]", errors, warnings, in_code=in_code, in_ref_or_note=in_ref_or_note)
     elif isinstance(obj, dict):
+        is_ref_only_ex = obj.get("ref_only") is True
         for k, v in obj.items():
             child_in_code = in_code or (k == "code" and isinstance(v, str))
-            scan_strings(v, f"{path}.{k}", errors, warnings, in_code=child_in_code)
+            child_ref_note = in_ref_or_note or is_ref_only_ex or k in ("uncertainties", "exercise_refs")
+            scan_strings(v, f"{path}.{k}", errors, warnings, in_code=child_in_code, in_ref_or_note=child_ref_note)
 
 
 def verify_image_file(workspace: Path, rel_path: str, ctx: str, errors: List[str]) -> None:
     if not rel_path or not isinstance(rel_path, str):
         errors.append(f"{ctx}: 图片路径为空")
         return
-    p = workspace / rel_path
+    p, path_err = safe_workspace_relpath(workspace, rel_path)
+    if path_err or p is None:
+        errors.append(f"{ctx}: 非法图片路径 ({path_err})")
+        return
     if not p.exists() or not p.is_file():
         errors.append(f"{ctx}: 图片文件不存在 -> {rel_path}")
         return
@@ -360,6 +196,7 @@ def _validate_exercise_list(
             errors.append(f"{ectx}: 必须为 dict")
             continue
         count += 1
+        _validate_exam_meta(ex, ectx, errors)
         if ex.get("ref_only") is True:
             ref_lbl = str(ex.get("title", "") or ex.get("number", "")).strip()
             if not ref_lbl:
@@ -377,6 +214,12 @@ def _validate_exercise_list(
             )
             if not has_expl:
                 errors.append(f"{ectx}: 缺少详细解析（需填写 explanation / ppt_explanation / supplement_explanation）")
+            ex_type = str(ex.get("type") or "").strip()
+            ex_num = str(ex.get("number") or "").strip()
+            if not EXERCISE_ORIGIN_TAG_RE.search(f"{ex_type} {ex_num}"):
+                warnings.append(
+                    f"{ectx}: 建议在 type 或 number 中明确标注题目身份标签（如 【原题·PPT】/【模拟题·加强理解】/【模拟题·章末巩固】）"
+                )
         if "options" in ex and ex["options"] is not None:
             if not isinstance(ex["options"], list) or any(not isinstance(o, str) for o in ex["options"]):
                 errors.append(f"{ectx}.options 必须为 list[str]")
@@ -415,9 +258,10 @@ def _validate_exercise_list(
 
 
 def validate_shard(
-    data: Dict[str, Any],
+    data: Any,
     filename: str,
     workspace: Path,
+    out_sec_ids: Optional[Set[str]] = None,
 ) -> Tuple[List[str], List[str], Set[str], Set[str], Set[str], Set[int], List[Tuple[str, str]], int]:
     errors: List[str] = []
     warnings: List[str] = []
@@ -427,6 +271,10 @@ def validate_shard(
     covered_slides: Set[int] = set()
     related_kp_refs: List[Tuple[str, str]] = []
     exercise_count = 0
+
+    if not isinstance(data, dict):
+        errors.append(f"{filename}: 顶层 JSON 必须为 dict（对象），当前类型: {type(data).__name__}")
+        return errors, warnings, used_originals, used_aux, known_kp_ids, covered_slides, related_kp_refs, exercise_count
 
     for key in REQUIRED_TOP_KEYS:
         if key not in data:
@@ -490,6 +338,8 @@ def validate_shard(
                 val = sec.get(sk)
                 if not isinstance(val, str) or not val.strip():
                     errors.append(f"{s_ctx}: 缺少非空字段 '{sk}'")
+            if out_sec_ids is not None and isinstance(sec.get("sec_id"), str) and sec["sec_id"].strip():
+                out_sec_ids.add(sec["sec_id"].strip())
             if "source_slides" in sec:
                 _collect_slides(sec.get("source_slides"), s_ctx, errors, covered_slides)
             if "knowledge_points" not in sec or not sec["knowledge_points"]:
@@ -510,12 +360,11 @@ def validate_shard(
                 kid = str(kp.get("kp_id", "")).strip()
                 if kid:
                     known_kp_ids.add(kid)
-                has_body = any(
-                    bool(kp.get(f))
-                    for f in ("definition", "mechanism", "steps", "tables", "formulas", "code", "callouts", "exercises", "exercise_refs")
-                )
+                has_body = any(bool(kp.get(f)) for f in KP_BODY_FIELDS)
                 if not has_body:
-                    errors.append(f"{k_ctx}: 内容体不能为空（definition / mechanism / steps 等至少填写一项）")
+                    errors.append(
+                        f"{k_ctx}: 内容体不能为空（definition / mechanism / steps / fields / examples / pitfalls 等至少填写一项）"
+                    )
                 _validate_exam_meta(kp, k_ctx, errors)
                 if "source_slides" in kp:
                     _collect_slides(kp.get("source_slides"), k_ctx, errors, covered_slides)
@@ -608,7 +457,6 @@ def validate_shard(
                     if rel:
                         used_aux.add(rel)
 
-                # Inline exercises tightly coupled right after this KP
                 if "exercises" in kp:
                     exercise_count += _validate_exercise_list(
                         kp.get("exercises"),
@@ -642,7 +490,6 @@ def validate_shard(
     if "exercise_refs" in data:
         _validate_exercise_refs(data.get("exercise_refs"), f"{filename}.exercise_refs", errors)
 
-    # Optional end-of-chapter mock exercises & legacy exercises alias
     if "mock_exercises" in data:
         exercise_count += _validate_exercise_list(
             data.get("mock_exercises"),
@@ -677,35 +524,127 @@ def validate_shard(
     return errors, warnings, used_originals, used_aux, known_kp_ids, covered_slides, related_kp_refs, exercise_count
 
 
+def validate_course_config(
+    cfg_path: Path,
+    all_kp_ids: Set[str],
+    all_sec_ids: Set[str],
+    errors: List[str],
+    warnings: List[str],
+) -> None:
+    """Validate course_config.json schema, appendix fields, and syllabus_outline target refs."""
+    if not cfg_path.exists():
+        errors.append(f"course_config: 配置文件不存在 -> {cfg_path}")
+        return
+    try:
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"{cfg_path.name}: JSON 解析失败 -> {exc}")
+        return
+
+    if not isinstance(cfg_data, dict):
+        errors.append(f"{cfg_path.name}: 顶层必须为 dict")
+        return
+
+    app = cfg_data.get("appendix")
+    if app is not None and not isinstance(app, dict):
+        errors.append(f"{cfg_path.name}.appendix: 必须为 dict")
+    elif isinstance(app, dict):
+        for ak in ("syllabus_outline", "checklist", "comparisons", "terms"):
+            if ak in app and app[ak] is not None and not isinstance(app[ak], list):
+                errors.append(f"{cfg_path.name}.appendix.{ak}: 必须为 list")
+        if "commands" in app and app["commands"] is not None and not isinstance(app["commands"], (list, dict)):
+            errors.append(f"{cfg_path.name}.appendix.commands: 必须为 list 或 dict")
+
+        valid_refs = all_kp_ids | all_sec_ids
+        syl_list = app.get("syllabus_outline")
+        if isinstance(syl_list, list):
+            for g_idx, grp in enumerate(syl_list):
+                g_ctx = f"{cfg_path.name}.appendix.syllabus_outline[{g_idx}]"
+                if not isinstance(grp, dict):
+                    errors.append(f"{g_ctx}: 必须为 dict")
+                    continue
+                items = grp.get("items")
+                if items is not None and not isinstance(items, list):
+                    errors.append(f"{g_ctx}.items: 必须为 list")
+                    continue
+                for i_idx, it in enumerate(items or []):
+                    i_ctx = f"{g_ctx}.items[{i_idx}]"
+                    if not isinstance(it, dict):
+                        errors.append(f"{i_ctx}: 必须为 dict")
+                        continue
+                    targets = it.get("targets")
+                    if targets is not None and not isinstance(targets, list):
+                        errors.append(f"{i_ctx}.targets: 必须为 list")
+                        continue
+                    for t_idx, tgt in enumerate(targets or []):
+                        t_ctx = f"{i_ctx}.targets[{t_idx}]"
+                        if not isinstance(tgt, dict):
+                            errors.append(f"{t_ctx}: 必须为 dict")
+                            continue
+                        ref = str(tgt.get("ref") or "").strip()
+                        if not ref:
+                            errors.append(f"{t_ctx}: 缺少非空字段 'ref'")
+                        elif valid_refs and ref not in valid_refs:
+                            errors.append(
+                                f"{t_ctx}: syllabus_outline 目标 ref='{ref}' 未匹配任何章节 sec_id 或 kp_id"
+                            )
+
+            if not (app.get("comparisons") or app.get("commands") or app.get("terms")):
+                app_kw_re = re.compile(r"附录|归纳比较|横向比较|主要命令|核心命令|网络术语|必知术语")
+                hit_kw = False
+                for grp in syl_list:
+                    if not isinstance(grp, dict):
+                        continue
+                    if app_kw_re.search(str(grp.get("chapter") or "")):
+                        hit_kw = True
+                        break
+                    for it in (grp.get("items") or []):
+                        if isinstance(it, dict) and app_kw_re.search(str(it.get("text") or "")):
+                            hit_kw = True
+                            break
+                    if hit_kw:
+                        break
+                if hit_kw:
+                    warnings.append(
+                        f"{cfg_path.name}.appendix.syllabus_outline 包含“附录/归纳比较/主要命令/网络术语”等字样，"
+                        "但 comparisons、commands、terms 全部为空；请将大纲附录专题完整展开写入独立速查模块，"
+                        "严禁仅压缩为 syllabus_outline 末尾几行索引。"
+                    )
+
+        chk_list = app.get("checklist")
+        if isinstance(chk_list, list) and valid_refs:
+            for c_idx, it in enumerate(chk_list):
+                if isinstance(it, dict):
+                    tsec = str(it.get("target_sec") or "").strip()
+                    if tsec and tsec not in valid_refs:
+                        warnings.append(
+                            f"{cfg_path.name}.appendix.checklist[{c_idx}].target_sec='{tsec}' 未匹配任何 sec_id 或 kp_id"
+                        )
+
+    scan_strings(cfg_data, cfg_path.name, errors, warnings)
+
+
 def update_build_state(meta_dir: Path, per_ch_status: Dict[int, Dict[str, Any]]) -> None:
-    meta_dir.mkdir(parents=True, exist_ok=True)
-    sf = meta_dir / "build_state.json"
-    state: Dict[str, Any] = {"updated_at": now_iso(), "prep": {}, "validation": {}, "compiled": {}}
-    if sf.exists():
-        try:
-            state = json.loads(sf.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    val = state.setdefault("validation", {})
-    for ch_num, info in per_ch_status.items():
-        val[str(ch_num)] = info
-    state["updated_at"] = now_iso()
-    sf.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    update_build_state_section(
+        meta_dir,
+        "validation",
+        {str(ch_num): info for ch_num, info in per_ch_status.items()},
+    )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate chapter JSON shards against ppt-to-starnote-notes v4 schema.")
+    parser = argparse.ArgumentParser(description="Validate chapter JSON shards against ppt-to-starnote-notes v4.5 schema.")
     parser.add_argument("files", nargs="*", help="Specific JSON files to validate.")
     parser.add_argument("--workspace", default=".", help="Workspace root directory.")
     parser.add_argument("--meta-dir", default="", help="Metadata dir (default: <workspace>/.tmp/notes_build).")
     parser.add_argument("--data-dir", default="", help="Chapter JSON directory (default: <meta-dir>/chapters).")
     parser.add_argument("--config", default="", help="Optional course_config.json path.")
-    parser.add_argument("--all", action="store_true", help="Validate all JSON files under --data-dir.")
+    parser.add_argument("--all", action="store_true", help="Validate all JSON files under --data-dir (plus course_config.json if present).")
     parser.add_argument(
         "--image-mode",
         choices=("curated", "all"),
         default="curated",
-        help="curated (v4 default): verify referenced images exist without enforcing 100%% slide screenshot dump; all: enforce legacy 100%% manifest coverage.",
+        help="curated (default): verify referenced images exist without enforcing 100%% slide screenshot dump; all: enforce legacy 100%% manifest coverage.",
     )
     parser.add_argument("--skip-manifest", action="store_true", help="Skip manifest check even in --image-mode all.")
     parser.add_argument(
@@ -722,7 +661,10 @@ def main() -> int:
     targets: List[Path] = []
     if args.all or not args.files:
         if data_dir.exists():
-            targets = sorted(data_dir.glob("*.json"), key=lambda p: natural_sort_key(p.name))
+            targets = sorted(
+                (p for p in data_dir.glob("*.json") if p.name.lower() not in NON_CHAPTER_JSON_NAMES),
+                key=lambda p: natural_sort_key(p.name),
+            )
     else:
         for f in args.files:
             p = Path(f)
@@ -731,7 +673,18 @@ def main() -> int:
                 p = cand
             targets.append(p.resolve())
 
-    if not targets and not args.config:
+    # Resolve course_config.json: explicit --config, or auto-discover in --all mode
+    cfg_to_validate: Optional[Path] = None
+    if args.config:
+        cfg_p = Path(args.config)
+        cfg_to_validate = cfg_p if cfg_p.is_absolute() else (workspace / cfg_p).resolve()
+    elif args.all:
+        for cand in (workspace / "course_config.json", meta_dir / "course_config.json"):
+            if cand.exists():
+                cfg_to_validate = cand
+                break
+
+    if not targets and cfg_to_validate is None:
         print(f"[ERROR] 未找到任何待校验的章节 JSON 文件（搜索目录：{data_dir}）。")
         return 1
 
@@ -749,6 +702,7 @@ def main() -> int:
     per_ch_originals: Dict[int, Set[str]] = {}
     per_ch_aux: Dict[int, Set[str]] = {}
     per_ch_kp_ids: Dict[int, Set[str]] = {}
+    all_sec_ids: Set[str] = set()
     per_ch_related_refs: Dict[int, List[Tuple[str, str]]] = {}
     per_ch_covered_slides: Dict[int, Set[int]] = {}
     per_ch_total_slides: Dict[int, int] = {}
@@ -768,24 +722,28 @@ def main() -> int:
             all_errors.append(f"{fp.name}: JSON 解析失败 -> {exc}")
             continue
 
-        errs, warns, used_orig, used_aux, kp_ids, cov_slides, rel_refs, ex_cnt = validate_shard(data, fp.name, workspace)
-        ch_num = data.get("chapter_num")
-        if isinstance(ch_num, int) and not isinstance(ch_num, bool):
-            per_ch_errors.setdefault(ch_num, []).extend(errs)
-            per_ch_originals.setdefault(ch_num, set()).update(used_orig)
-            per_ch_aux.setdefault(ch_num, set()).update(used_aux)
-            per_ch_kp_ids.setdefault(ch_num, set()).update(kp_ids)
-            per_ch_related_refs.setdefault(ch_num, []).extend(rel_refs)
-            per_ch_covered_slides.setdefault(ch_num, set()).update(cov_slides)
-            per_ch_exercises[ch_num] = per_ch_exercises.get(ch_num, 0) + ex_cnt
-            if isinstance(data.get("total_slides"), int) and data["total_slides"] > 0:
-                per_ch_total_slides[ch_num] = max(per_ch_total_slides.get(ch_num, 0), data["total_slides"])
-            b_cnt = per_ch_bold.setdefault(ch_num, Counter())
-            u_cnt = per_ch_ul.setdefault(ch_num, Counter())
-            r_cnt = per_ch_red.setdefault(ch_num, Counter())
-            per_ch_plain_chars[ch_num] = per_ch_plain_chars.get(ch_num, 0) + collect_emphasis_stats(
-                data, b_cnt, u_cnt, r_cnt
-            )
+        errs, warns, used_orig, used_aux, kp_ids, cov_slides, rel_refs, ex_cnt = validate_shard(
+            data, fp.name, workspace, out_sec_ids=all_sec_ids
+        )
+        if isinstance(data, dict):
+            ch_num = data.get("chapter_num")
+            if isinstance(ch_num, int) and not isinstance(ch_num, bool):
+                per_ch_errors.setdefault(ch_num, []).extend(errs)
+                per_ch_originals.setdefault(ch_num, set()).update(used_orig)
+                per_ch_aux.setdefault(ch_num, set()).update(used_aux)
+                per_ch_kp_ids.setdefault(ch_num, set()).update(kp_ids)
+                per_ch_related_refs.setdefault(ch_num, []).extend(rel_refs)
+                per_ch_covered_slides.setdefault(ch_num, set()).update(cov_slides)
+                per_ch_exercises[ch_num] = per_ch_exercises.get(ch_num, 0) + ex_cnt
+                raw_tot = data.get("total_slides")
+                if isinstance(raw_tot, int) and not isinstance(raw_tot, bool) and raw_tot > 0:
+                    per_ch_total_slides[ch_num] = max(per_ch_total_slides.get(ch_num, 0), raw_tot)
+                b_cnt = per_ch_bold.setdefault(ch_num, Counter())
+                u_cnt = per_ch_ul.setdefault(ch_num, Counter())
+                r_cnt = per_ch_red.setdefault(ch_num, Counter())
+                per_ch_plain_chars[ch_num] = per_ch_plain_chars.get(ch_num, 0) + collect_emphasis_stats(
+                    data, b_cnt, u_cnt, r_cnt
+                )
         all_errors.extend(errs)
         all_warnings.extend(warns)
 
@@ -823,70 +781,28 @@ def main() -> int:
                     f"第 {ch_num:02d} 章下划线短语 ++'{phrase}'++ 重复 {cnt} 次（>3次），建议精简重复划线"
                 )
 
-    # Validate cross-links from chapter exercises to kp_id within each merged chapter
-    for ch_num, refs in sorted(per_ch_related_refs.items()):
-        known = per_ch_kp_ids.get(ch_num, set())
-        for ectx, target_kp in refs:
-            if known and target_kp not in known:
-                all_warnings.append(f"第 {ch_num:02d} 章 {ectx}.related_kp='{target_kp}' 未匹配到本章 kp_id")
+    # Resolve related_kp globally across ALL validated chapters (supports cross-chapter mock exam chapters)
+    global_kp_ids: Set[str] = set()
+    for ks in per_ch_kp_ids.values():
+        global_kp_ids.update(ks)
 
-    # Optional 100% slide-number traceability check when chapter supplies total_slides & source_slides
+    for ch_num, refs in sorted(per_ch_related_refs.items()):
+        for ectx, target_kp in refs:
+            if global_kp_ids and target_kp not in global_kp_ids:
+                all_warnings.append(f"第 {ch_num:02d} 章 {ectx}.related_kp='{target_kp}' 未匹配到任何章节的 kp_id")
+
+    # Enforce 100% slide-number traceability whenever total_slides > 0 (even if source_slides was omitted)
     for ch_num, tot in sorted(per_ch_total_slides.items()):
         cov = per_ch_covered_slides.get(ch_num, set())
-        if cov:
-            missing_pgs = sorted(set(range(1, tot + 1)) - cov)
-            if missing_pgs:
-                msg = f"第 {ch_num:02d} 章页码文字溯源未满 100%（共 {tot} 页，缺 {len(missing_pgs)} 页：{missing_pgs[:10]}）"
-                all_errors.append(msg)
-                per_ch_errors.setdefault(ch_num, []).append(msg)
+        missing_pgs = sorted(set(range(1, tot + 1)) - cov)
+        if missing_pgs:
+            msg = f"第 {ch_num:02d} 章页码文字溯源未满 100%（共 {tot} 页，缺 {len(missing_pgs)} 页：{missing_pgs[:10]}）"
+            all_errors.append(msg)
+            per_ch_errors.setdefault(ch_num, []).append(msg)
 
-    # Validate optional course_config.json when --config is explicitly passed
-    if args.config:
-        cfg_p = Path(args.config)
-        if not cfg_p.is_absolute():
-            cfg_p = (workspace / cfg_p).resolve()
-        if not cfg_p.exists():
-            all_errors.append(f"course_config: 配置文件不存在 -> {cfg_p}")
-        else:
-            try:
-                cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
-                if not isinstance(cfg_data, dict):
-                    all_errors.append(f"{cfg_p.name}: 顶层必须为 dict")
-                else:
-                    app = cfg_data.get("appendix")
-                    if app is not None and not isinstance(app, dict):
-                        all_errors.append(f"{cfg_p.name}.appendix: 必须为 dict")
-                    elif isinstance(app, dict):
-                        for ak in ("syllabus_outline", "checklist", "comparisons", "terms"):
-                            if ak in app and app[ak] is not None and not isinstance(app[ak], list):
-                                all_errors.append(f"{cfg_p.name}.appendix.{ak}: 必须为 list")
-                        if "commands" in app and app["commands"] is not None and not isinstance(app["commands"], (list, dict)):
-                            all_errors.append(f"{cfg_p.name}.appendix.commands: 必须为 list 或 dict")
-                        syl_list = app.get("syllabus_outline")
-                        if isinstance(syl_list, list) and not (app.get("comparisons") or app.get("commands") or app.get("terms")):
-                            app_kw_re = re.compile(r"附录|归纳比较|横向比较|主要命令|核心命令|网络术语|必知术语")
-                            hit_kw = False
-                            for grp in syl_list:
-                                if not isinstance(grp, dict):
-                                    continue
-                                if app_kw_re.search(str(grp.get("chapter") or "")):
-                                    hit_kw = True
-                                    break
-                                for it in (grp.get("items") or []):
-                                    if isinstance(it, dict) and app_kw_re.search(str(it.get("text") or "")):
-                                        hit_kw = True
-                                        break
-                                if hit_kw:
-                                    break
-                            if hit_kw:
-                                all_warnings.append(
-                                    f"{cfg_p.name}.appendix.syllabus_outline 包含“附录/归纳比较/主要命令/网络术语”等字样，"
-                                    "但 comparisons、commands、terms 全部为空；请将大纲附录专题完整展开写入独立速查模块，"
-                                    "严禁仅压缩为 syllabus_outline 末尾几行索引。"
-                                )
-                    scan_strings(cfg_data, cfg_p.name, all_errors, all_warnings)
-            except Exception as exc:
-                all_errors.append(f"{cfg_p.name}: JSON 解析失败 -> {exc}")
+    # Validate course_config.json (explicit --config or auto-discovered in --all)
+    if cfg_to_validate is not None:
+        validate_course_config(cfg_to_validate, global_kp_ids, all_sec_ids, all_errors, all_warnings)
 
     # Legacy 100% image coverage check only when --image-mode all
     if args.image_mode == "all" and not args.skip_manifest and manifest_chapters:
@@ -934,7 +850,8 @@ def main() -> int:
         return 1
 
     if not targets:
-        print(f"[PASS] 配置文件 {Path(args.config).name} 校验通过！")
+        assert cfg_to_validate is not None
+        print(f"[PASS] 配置文件 {cfg_to_validate.name} 校验通过！")
         return 0
 
     print(

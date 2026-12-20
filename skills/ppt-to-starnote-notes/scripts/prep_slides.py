@@ -1,37 +1,61 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PDF-first slide preprocessor for ppt-to-starnote-notes (v4).
+PDF-first slide preprocessor for ppt-to-starnote-notes (v4.5).
 
-Features:
-- Auto-discovers course PDFs (excluding generated study-note PDFs) and detects .ppt/.pptx files.
-- Supports --index-only fast catalog scan before committing heavy work.
-- Primary PyMuPDF (fitz) engine with automatic PySide6.QtPdf fallback:
-  * Extracts verbatim slide text plus native emphasis cues (red_spans, bold_spans, underline_spans).
-  * Automatically filters repeated template/header/logo image xrefs (appearing on >=3 slides).
-  * Curated figure extraction (--assets-mode curated, default): extracts & trims embedded charts/
-    diagrams cleanly instead of dumping full-page screenshots for pure text slides; falls back to
-    smart-cropped full slide only for vector-heavy diagram pages.
-  * Preserves --assets-mode all for backward-compatible full-slide extraction.
-- Supports optional animation sequence strips via --anim-config.
-- Builds adaptive 2x2 / 3x3 annotated review contact sheets (JPEG/PNG) in <meta-dir>/review_sheets/.
-- Splits chapters into compact plain-text shards (<meta-dir>/shards/) with animation prefix folding.
-- Maintains resumable build_state.json for partial/incremental chapter runs (--chapters).
+Key v4.5 upgrades:
+- Proper `page.rotation_matrix` transform on rotated pages (/Rotate 90/180/270) and
+  exact reflection CTM handling (TRANSPOSE/TRANSVERSE).
+- Constrains `repeated_xrefs` (>=3 pages) by size/edge-band/consistent-bbox so
+  animated central diagrams survive.
+- Supports on-demand page rendering for `--anim-config` in default `--assets-mode curated`
+  with workspace-relative path resolution.
+- Fixes `span_is_underlined` for 1.0-1.25x line-spaced paragraphs and `"re"` filled rects.
+- Fixes animation folding (`build_compact_shard_text`): hashes figure content/xref,
+  strips slide-number noise, preserves section dividers and emphasis cues.
+- Fixes `infer_chapter_num` (word boundary, Chinese numerals, `00_导论.pdf`), slug collision
+  disambiguation, Pass-2 whitespace normalization, height-scaled title threshold, input+flag
+  cache fingerprinting + stale shard purge, intra-PDF page-range sharding, and `--auto-convert-ppt`.
 """
 
 from __future__ import annotations
 
 import argparse
-import datetime as dt
+import hashlib
 import io
 import json
 import os
 import re
+import statistics
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _core.imaging import (  # noqa: E402,F401
+    cap_image_width,
+    find_cjk_font_path,
+    image_color_complexity,
+    load_pil_font,
+    make_contact_sheets,
+    make_strip,
+    trim_near_white,
+)
+from _core.ppt_convert import convert_ppts_to_pdf  # noqa: E402
+from _core.state_io import (  # noqa: E402,F401
+    atomic_write_json,
+    load_build_state,
+    natural_sort_key,
+    now_iso,
+    rel_to_workspace,
+    save_build_state,
+    setup_win32_utf8_stdio,
+)
 
 try:
     import numpy as np
@@ -57,35 +81,13 @@ try:
 except Exception:  # pragma: no cover
     QSize = QFontDatabase = QImage = QPdfDocument = QApplication = Any  # type: ignore
 
-if sys.platform == "win32":
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+setup_win32_utf8_stdio()
 
 EXCLUDED_PDF_KEYWORDS = ("复习笔记", "复习全书", "速查小册子", "待确认与遗漏清单", "索引", "study_guide")
-EXCLUDED_DIR_NAMES = {".tmp", ".git", "chapters", "chapters_data", "assets", "figures", "scripts", "outputs", "__pycache__", "复习手册"}
+# NOTE: Do NOT exclude user `chapters/` directory! Compiled split outputs are excluded via build_state.
+EXCLUDED_DIR_NAMES = {".tmp", ".git", "chapters_data", "assets", "figures", "scripts", "outputs", "__pycache__", "复习手册"}
 
-
-def now_iso() -> str:
-    return dt.datetime.now().isoformat(timespec="seconds")
-
-
-def load_pil_font(size: int = 20) -> ImageFont.ImageFont:
-    candidates = [
-        r"C:\Windows\Fonts\msyhbd.ttc",
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ]
-    for fp in candidates:
-        if os.path.exists(fp):
-            try:
-                return ImageFont.truetype(fp, size)
-            except Exception:
-                pass
-    return ImageFont.load_default()
+_rel_to_workspace = rel_to_workspace
 
 
 def init_qt_app() -> Any:
@@ -101,29 +103,86 @@ def init_qt_app() -> Any:
     ):
         if os.path.exists(fp):
             QFontDatabase.addApplicationFont(fp)
+    cjk_fp = find_cjk_font_path(prefer_bold=False)
+    if cjk_fp is not None:
+        QFontDatabase.addApplicationFont(str(cjk_fp))
     return app
 
 
-def natural_sort_key(text: str) -> List[Any]:
-    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", text)]
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _parse_cn_or_int(token: str) -> Optional[int]:
+    s = str(token or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if s in _CN_DIGITS:
+        return _CN_DIGITS[s]
+    # Handle 10..99 in Chinese numerals: 十, 十一, 二十, 二十三
+    if "十" in s:
+        parts = s.split("十", 1)
+        tens = 1 if not parts[0] else _CN_DIGITS.get(parts[0])
+        if tens is None:
+            return None
+        ones = 0 if not parts[1] else _CN_DIGITS.get(parts[1])
+        if ones is None:
+            return None
+        return tens * 10 + ones
+    return None
 
 
 def infer_chapter_num(rel_path: str, fallback: int = 1) -> int:
-    """Infer chapter number cleanly from path or filename."""
+    """
+    Infer chapter number cleanly from path or filename:
+    - Handles Chinese numerals (`第一章`, `第十二章`, `第零章`)
+    - Uses leading word boundary so `switch_03.pdf` / `4-2_switch_03.pdf` is not misclassified as `ch_03`
+    - Preserves chapter `0` for explicit `00_导论.pdf` / `第0章` / `ch00`
+    """
     norm = rel_path.replace("\\", "/")
-    patterns = [
-        r"第\s*(\d{1,2})\s*章",
-        r"(?:ch|chap|chapter|unit|lec|lecture|module|part)[_\-\s]*0*(\d{1,2})\b",
-        r"(?:^|/)0*(\d{1,2})(?:\.\d+)?[_\-\s\.]",
-        r"(?:^|/)[a-zA-Z]*0*(\d{1,2})[_\-\s]",
-    ]
-    for pat in patterns:
-        m = re.search(pat, norm, re.IGNORECASE)
-        if m:
-            num = int(m.group(1))
-            if 1 <= num <= 99:
-                return num
-    digits = re.findall(r"\d+", Path(norm).stem)
+
+    # 1. Explicit Chinese chapter heading: 第X章 (Arabic or Chinese numerals)
+    m_cn = re.search(r"第\s*([0-9零〇一二两三四五六七八九十]{1,3})\s*章", norm)
+    if m_cn:
+        val = _parse_cn_or_int(m_cn.group(1))
+        if val is not None and 0 <= val <= 99:
+            return val
+
+    # 2. Explicit keyword prefix with strict leading boundary (prevents `switch_03` matching `ch_03`)
+    m_kw = re.search(
+        r"(?<![A-Za-z0-9])(?:ch|chap|chapter|unit|lec|lecture|module|part)[_\-\s]*0*(\d{1,2})\b",
+        norm,
+        re.IGNORECASE,
+    )
+    if m_kw:
+        num = int(m_kw.group(1))
+        if 0 <= num <= 99:
+            return num
+
+    # 3. Leading numeric path segment or filename prefix: `00_导论.pdf`, `4-2_switch_03.pdf`, `04.1_xxx.pdf`
+    m_lead = re.search(r"(?:^|/)0*(\d{1,2})(?:\.\d+)?[_\-\s\.]", norm)
+    if m_lead:
+        num = int(m_lead.group(1))
+        if 0 <= num <= 99:
+            return num
+
+    # 4. Short prefix letter(s) + digits at start of filename: `L4-2.pdf`, `C03_intro.pdf`
+    stem = Path(norm).stem
+    m_short = re.match(r"^[A-Za-z]{1,2}0*(\d{1,2})(?:[_\-\s\.]|$)", stem)
+    if m_short:
+        num = int(m_short.group(1))
+        if 0 <= num <= 99:
+            return num
+
+    # 5. Pure digits filename: `03.pdf`
+    if re.fullmatch(r"0*(\d{1,2})", stem):
+        num = int(stem)
+        if 0 <= num <= 99:
+            return num
+
+    # 6. Fallback: first digit group in stem (only if >=1, or keep fallback)
+    digits = re.findall(r"\d+", stem)
     if digits:
         val = int(digits[0])
         if 1 <= val <= 99:
@@ -134,6 +193,22 @@ def infer_chapter_num(rel_path: str, fallback: int = 1) -> int:
 def make_safe_slug(stem: str) -> str:
     slug = re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", stem).strip("_")
     return slug[:60] if slug else "slide"
+
+
+def make_unique_slug(stem: str, rel_file: str, used_slugs: Set[str]) -> str:
+    """Create a collision-free slug per chapter (disambiguating duplicate/60-char-truncated names)."""
+    base = make_safe_slug(stem)
+    if base not in used_slugs:
+        used_slugs.add(base)
+        return base
+    h = hashlib.md5(rel_file.encode("utf-8")).hexdigest()[:6]
+    cand = f"{base[:53]}_{h}"
+    n = 2
+    while cand in used_slugs:
+        cand = f"{base[:50]}_{h}_{n}"
+        n += 1
+    used_slugs.add(cand)
+    return cand
 
 
 def parse_chapter_filter(spec: Optional[str]) -> Optional[Set[int]]:
@@ -152,7 +227,9 @@ def parse_chapter_filter(spec: Optional[str]) -> Optional[Set[int]]:
     return out
 
 
-_RE_BASE64_DATA_URI = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+")
+_RE_BASE64_DATA_URI = re.compile(
+    r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+(?:[\r\n]+[A-Za-z0-9+/=]+)*"
+)
 
 
 def strip_legacy_base64_jsons(
@@ -183,17 +260,30 @@ def strip_legacy_base64_jsons(
     return count
 
 
-def discover_source_files(workspace: Path, pattern: str, recursive: bool) -> Tuple[List[Path], List[Path]]:
-    """Return (pdf_files, ppt_files) excluding generated notes and build dirs."""
+def discover_source_files(
+    workspace: Path,
+    pattern: str,
+    recursive: bool,
+    excluded_rel_paths: Optional[Set[str]] = None,
+) -> Tuple[List[Path], List[Path]]:
+    """Return (pdf_files, ppt_files) excluding generated notes and build dirs (preserving user `chapters/`)."""
     pdf_files: List[Path] = []
     ppt_files: List[Path] = []
+    excl_rel = {p.replace("\\", "/") for p in (excluded_rel_paths or set())}
 
     iterator = workspace.rglob("*") if recursive else workspace.glob("*")
     for p in iterator:
         if not p.is_file():
             continue
-        rel_parts = p.relative_to(workspace).parts
-        if any(part in EXCLUDED_DIR_NAMES or part.startswith(".") or part.endswith("_网页版资源") for part in rel_parts[:-1]):
+        rel = p.relative_to(workspace)
+        rel_posix = rel.as_posix()
+        if rel_posix in excl_rel:
+            continue
+        rel_parts = rel.parts
+        if any(
+            part in EXCLUDED_DIR_NAMES or part.startswith(".") or part.endswith("_网页版资源")
+            for part in rel_parts[:-1]
+        ):
             continue
         ext = p.suffix.lower()
         if ext == ".pdf":
@@ -220,7 +310,10 @@ def rgb_int_to_tuple(color_int: int) -> Tuple[int, int, int]:
 
 
 def collect_underline_segments(page: Any) -> List[Tuple[float, float, float]]:
-    """Return list of (x0, x1, y) for horizontal underline strokes/thin rects, excluding header/footer/dividers."""
+    """
+    Return list of (x0, x1, y) for horizontal underline strokes and thin filled `"re"` rects,
+    including those nested inside compound drawings, excluding header/footer/full-width dividers.
+    """
     segs: List[Tuple[float, float, float]] = []
     pw = max(1.0, float(page.rect.width))
     ph = max(1.0, float(page.rect.height))
@@ -228,21 +321,30 @@ def collect_underline_segments(page: Any) -> List[Tuple[float, float, float]]:
         drawings = page.get_drawings()
     except Exception:
         return segs
+
+    def _maybe_add_rect(r: Any) -> None:
+        if r is None:
+            return
+        w = float(r.width)
+        h = float(r.height)
+        ly = (float(r.y0) + float(r.y1)) / 2.0
+        if 8.0 <= w <= pw * 0.82 and h <= 3.5 and (ph * 0.14 <= ly <= ph * 0.92):
+            segs.append((float(r.x0), float(r.x1), ly))
+
     for d in drawings:
-        rect = d.get("rect")
-        if rect is not None:
-            w = rect.width
-            h = rect.height
-            ly = (rect.y0 + rect.y1) / 2.0
-            if 8.0 <= w <= pw * 0.78 and h <= 3.0 and (ph * 0.16 <= ly <= ph * 0.90):
-                segs.append((rect.x0, rect.x1, ly))
+        _maybe_add_rect(d.get("rect"))
         for item in d.get("items", []):
-            if item and item[0] == "l":
+            if not item:
+                continue
+            op = item[0]
+            if op == "l" and len(item) >= 3:
                 p1, p2 = item[1], item[2]
-                w = abs(p2.x - p1.x)
-                ly = (p1.y + p2.y) / 2.0
-                if abs(p1.y - p2.y) <= 2.0 and 8.0 <= w <= pw * 0.78 and (ph * 0.16 <= ly <= ph * 0.90):
-                    segs.append((min(p1.x, p2.x), max(p1.x, p2.x), ly))
+                w = abs(float(p2.x) - float(p1.x))
+                ly = (float(p1.y) + float(p2.y)) / 2.0
+                if abs(float(p1.y) - float(p2.y)) <= 2.0 and 8.0 <= w <= pw * 0.82 and (ph * 0.14 <= ly <= ph * 0.92):
+                    segs.append((min(float(p1.x), float(p2.x)), max(float(p1.x), float(p2.x)), ly))
+            elif op == "re" and len(item) >= 2:
+                _maybe_add_rect(item[1])
     return segs
 
 
@@ -251,28 +353,71 @@ def span_is_underlined(
     segs: List[Tuple[float, float, float]],
     page_spans: Optional[List[Tuple[float, float, float, float]]] = None,
 ) -> bool:
-    sx0, _, sx1, sy1 = bbox
+    """
+    Detect whether a text span is underlined while avoiding false suppression in
+    tightly line-spaced (1.0x-1.25x) paragraphs and still filtering table borders / fraction bars.
+    """
+    sx0, sy0, sx1, sy1 = bbox
     sw = max(1.0, sx1 - sx0)
+    sh = max(1.0, sy1 - sy0)
+    s_cx = 0.5 * (sx0 + sx1)
+
     for lx0, lx1, ly in segs:
-        if (sy1 - 3.5) <= ly <= (sy1 + 5.0):
-            overlap = min(sx1, lx1) - max(sx0, lx0)
-            if overlap >= 0.45 * sw or overlap >= 10.0:
-                if page_spans:
-                    seg_w = max(1.0, lx1 - lx0)
-                    is_bar_or_border = False
-                    for ob in page_spans:
-                        if ob == bbox:
-                            continue
-                        ox0, oy0, ox1, _ = ob
-                        if (ly - 2.0) <= oy0 <= (ly + 14.0):
-                            ow = max(1.0, ox1 - ox0)
-                            ov = min(lx1, ox1) - max(lx0, ox0)
-                            if ov >= 0.40 * min(seg_w, ow):
-                                is_bar_or_border = True
-                                break
-                    if is_bar_or_border:
-                        continue
-                return True
+        if not ((sy1 - 3.5) <= ly <= (sy1 + 5.0)):
+            continue
+        overlap = min(sx1, lx1) - max(sx0, lx0)
+        if not (overlap >= 0.45 * sw or overlap >= 10.0):
+            continue
+
+        seg_w = max(1.0, lx1 - lx0)
+        l_cx = 0.5 * (lx0 + lx1)
+        gap_above = ly - sy1
+        hugs_baseline = gap_above <= max(2.4, sh * 0.20)
+        is_wide_divider = seg_w > max(sw * 1.65, sw + 60.0) and seg_w > 120.0
+
+        if page_spans:
+            is_bar_or_border = False
+            for ob in page_spans:
+                if ob == bbox:
+                    continue
+                ox0, oy0, ox1, oy1 = ob
+                # Only spans strictly below `ly` (not same-line spans)
+                if oy0 < ly - 1.5 or oy0 > ly + 14.0:
+                    continue
+                ow = max(1.0, ox1 - ox0)
+                ov = min(lx1, ox1) - max(lx0, ox0)
+                if ov < 0.40 * min(seg_w, ow):
+                    continue
+                gap_below = oy0 - ly
+
+                if is_wide_divider:
+                    is_bar_or_border = True
+                    break
+
+                if hugs_baseline:
+                    # In 1.0-1.25x paragraphs, the next line naturally sits 1-6pt below `ly`.
+                    # Only treat as fraction bar when both numerator & denominator are short & centered on the bar.
+                    o_cx = 0.5 * (ox0 + ox1)
+                    if (
+                        sw < 70.0
+                        and ow < 70.0
+                        and seg_w < 100.0
+                        and gap_above >= 1.2
+                        and gap_below >= 0.5
+                        and abs(s_cx - l_cx) <= 8.0
+                        and abs(o_cx - l_cx) <= 8.0
+                    ):
+                        is_bar_or_border = True
+                        break
+                else:
+                    # Line floats significantly below the span (>2.4pt): if another span sits right below, it's a border/bar
+                    if gap_below <= 10.0 and gap_above >= gap_below * 0.75:
+                        is_bar_or_border = True
+                        break
+
+            if is_bar_or_border:
+                continue
+        return True
     return False
 
 
@@ -293,43 +438,12 @@ def dedup_phrases(items: List[str], ignore_set: Optional[Set[str]] = None, max_i
     return out
 
 
-def image_color_complexity(pil_img: Image.Image) -> Tuple[float, int]:
-    """Return (near_white_ratio, quantized_color_count) to distinguish real diagrams from flat cards."""
-    small = pil_img.convert("RGB").resize((48, 48))
-    px = list(small.get_flattened_data()) if hasattr(small, "get_flattened_data") else list(small.getdata())
-    light = sum(1 for r, g, b in px if r > 235 and g > 235 and b > 235) / max(1, len(px))
-    quant = len({(r // 32, g // 32, b // 32) for r, g, b in px})
-    return round(light, 2), quant
-
-
-def trim_near_white(pil_img: Image.Image, pad: int = 8, thresh: int = 246) -> Image.Image:
-    rgb = pil_img.convert("RGB")
-    bg = Image.new("RGB", rgb.size, (255, 255, 255))
-    diff = ImageChops.difference(rgb, bg)
-    gray = diff.convert("L").point(lambda p: 255 if p > (255 - thresh) else 0)
-    bbox = gray.getbbox()
-    if not bbox:
-        return rgb
-    x0 = max(0, bbox[0] - pad)
-    y0 = max(0, bbox[1] - pad)
-    x1 = min(rgb.width, bbox[2] + pad)
-    y1 = min(rgb.height, bbox[3] + pad)
-    return rgb.crop((x0, y0, x1, y1))
-
-
-def cap_image_width(pil_img: Image.Image, max_width_px: int = 1500) -> Image.Image:
-    if pil_img.width > max_width_px:
-        new_h = max(1, int(round(pil_img.height * (max_width_px / float(pil_img.width)))))
-        return pil_img.resize((max_width_px, new_h), Image.Resampling.LANCZOS)
-    return pil_img
-
-
 def _apply_pdf_image_transform(
     im: Image.Image,
     transform: Any,
     page_rotation: int = 0,
 ) -> Image.Image:
-    """Apply PDF image CTM orientation/flip and page rotation for fallback raw-stream extraction."""
+    """Apply exact PDF image CTM orientation/reflection (including TRANSPOSE/TRANSVERSE) and page rotation."""
     if isinstance(transform, (tuple, list)) and len(transform) == 6:
         a, b, c, d, _e, _f = (float(v) for v in transform)
         if abs(b) > abs(a) and abs(c) > abs(d):
@@ -337,15 +451,18 @@ def _apply_pdf_image_transform(
                 im = im.transpose(Image.Transpose.ROTATE_270)
             elif b < 0 and c > 0:
                 im = im.transpose(Image.Transpose.ROTATE_90)
-            else:
-                im = im.transpose(Image.Transpose.ROTATE_90)
-                if b < 0 or c < 0:
-                    im = im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+            elif b > 0 and c > 0:
+                im = im.transpose(Image.Transpose.TRANSPOSE)
+            else:  # b < 0 and c < 0
+                im = im.transpose(Image.Transpose.TRANSVERSE)
         else:
-            if a < 0:
-                im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            if d < 0:
-                im = im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+            if a < 0 and d < 0:
+                im = im.transpose(Image.Transpose.ROTATE_180)
+            else:
+                if a < 0:
+                    im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                if d < 0:
+                    im = im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
     rot = int(page_rotation or 0) % 360
     if rot == 90:
         im = im.transpose(Image.Transpose.ROTATE_270)
@@ -354,6 +471,79 @@ def _apply_pdf_image_transform(
     elif rot == 270:
         im = im.transpose(Image.Transpose.ROTATE_90)
     return im
+
+
+def _display_bbox_for_page(page: Any, raw_bbox: Any) -> Any:
+    """Transform an unrotated MediaBox image bbox into display coordinates via page.rotation_matrix."""
+    rect = fitz.Rect(raw_bbox)
+    rot = int(getattr(page, "rotation", 0) or 0) % 360
+    if rot != 0:
+        try:
+            rect = rect * page.rotation_matrix
+        except Exception:
+            pass
+    return rect
+
+
+def _detect_repeated_template_xrefs(doc: Any) -> Set[int]:
+    """
+    Identify template/header/footer/logo/background image xrefs appearing on >=3 pages.
+    Constrains by consistent bbox + (small logo/icon OR full background OR edge-band)
+    so animated central diagrams reused across >=3 build slides survive!
+    """
+    placements: Dict[int, Dict[int, Tuple[float, float, float, float]]] = {}
+    for p_idx in range(len(doc)):
+        pg = doc[p_idx]
+        pw = max(1.0, float(pg.rect.width))
+        ph = max(1.0, float(pg.rect.height))
+        try:
+            infos = pg.get_image_info(xrefs=True)
+        except Exception:
+            infos = []
+        for info in infos:
+            xref = int(info.get("xref", 0) or 0)
+            if xref <= 0:
+                continue
+            rect = _display_bbox_for_page(pg, info.get("bbox", (0, 0, 0, 0))) & pg.rect
+            if rect.is_empty:
+                continue
+            norm_box = (
+                float(rect.x0) / pw,
+                float(rect.y0) / ph,
+                float(rect.x1) / pw,
+                float(rect.y1) / ph,
+            )
+            placements.setdefault(xref, {})[p_idx + 1] = norm_box
+
+    repeated: Set[int] = set()
+    for xref, page_boxes in placements.items():
+        if len(page_boxes) < 3:
+            continue
+        boxes = list(page_boxes.values())
+        xs0 = [b[0] for b in boxes]
+        ys0 = [b[1] for b in boxes]
+        xs1 = [b[2] for b in boxes]
+        ys1 = [b[3] for b in boxes]
+        max_spread = max(
+            max(xs0) - min(xs0),
+            max(ys0) - min(ys0),
+            max(xs1) - min(xs1),
+            max(ys1) - min(ys1),
+        )
+        if max_spread > 0.04:
+            # Moving / resized image across pages -> not a static template watermark
+            continue
+        areas = [max(0.0, (b[2] - b[0]) * (b[3] - b[1])) for b in boxes]
+        med_area = statistics.median(areas)
+        edge_hits = sum(
+            1
+            for b in boxes
+            if (b[3] <= 0.18 or b[1] >= 0.84 or b[2] <= 0.15 or b[0] >= 0.85)
+        )
+        edge_ratio = edge_hits / len(boxes)
+        if med_area < 0.06 or med_area >= 0.85 or edge_ratio >= 0.70:
+            repeated.add(xref)
+    return repeated
 
 
 def is_meaningful_embedded_image(
@@ -366,9 +556,13 @@ def is_meaningful_embedded_image(
     xref = int(info.get("xref", 0) or 0)
     if xref <= 0 or xref in repeated_xrefs:
         return None
-    bbox = info.get("bbox", (0, 0, 0, 0))
-    bw = max(0.0, float(bbox[2]) - float(bbox[0]))
-    bh = max(0.0, float(bbox[3]) - float(bbox[1]))
+    raw_bbox = info.get("bbox", (0, 0, 0, 0))
+    disp_rect = _display_bbox_for_page(page, raw_bbox)
+    clip_rect = disp_rect & page.rect
+    if clip_rect.is_empty:
+        return None
+    bw = max(0.0, float(clip_rect.width))
+    bh = max(0.0, float(clip_rect.height))
     pw = max(1.0, float(page.rect.width))
     ph = max(1.0, float(page.rect.height))
     area_ratio = (bw * bh) / (pw * ph)
@@ -376,15 +570,14 @@ def is_meaningful_embedded_image(
         return None
     # Skip flat decorative background images heavily covered by slide body text
     try:
-        ov_txt = page.get_text("text", clip=fitz.Rect(bbox)) or ""
+        ov_txt = page.get_text("text", clip=clip_rect) or ""
         if len("".join(ov_txt.split())) > 30:
             return None
     except Exception:
         pass
     im: Optional[Image.Image] = None
     try:
-        clip_rect = fitz.Rect(bbox) & page.rect
-        if clip_rect.is_empty or clip_rect.width < 20 or clip_rect.height < 20:
+        if clip_rect.width < 20 or clip_rect.height < 20:
             return None
         render_scale = max(2.0, min(3.5, 1300.0 / max(clip_rect.width, 1.0)))
         pix = page.get_pixmap(
@@ -454,7 +647,6 @@ def looks_like_vector_diagram_page(page: Any, text_char_count: int) -> bool:
             if not it:
                 continue
             if it[0] == "c":
-                # Ignore tiny corner-radius arcs of rounded UI text cards
                 if w > 28 and h > 28 and (w * h) / page_area < 0.25:
                     diagonal_or_curve += 1
             elif it[0] == "l":
@@ -467,7 +659,6 @@ def looks_like_vector_diagram_page(page: Any, text_char_count: int) -> bool:
     span_h = (max(ys) - min(ys)) / ph
     if span_w < 0.30 or span_h < 0.25:
         return False
-    # Require genuine chart/diagram geometry (diagonal arrows/curves) OR sparse text with dense vector graphics
     return (diagonal_or_curve >= 12 and text_char_count < 220) or (interior_shapes >= 60 and text_char_count < 110)
 
 
@@ -478,16 +669,20 @@ def render_page_fitz_pil(page: Any, scale: float = 2.0) -> Image.Image:
 
 
 def render_page_qt_pil(doc: Any, page_idx: int, scale: float = 2.0) -> Image.Image:
-    """Render a PDF page via PySide6.QtPdf to an opaque white RGB PIL.Image."""
+    """Render a PDF page via PySide6.QtPdf to an opaque white RGB PIL.Image (safe even when numpy is absent)."""
     pt_size = doc.pagePointSize(page_idx)
     w_px = max(200, int(round(pt_size.width() * scale)))
     h_px = max(150, int(round(pt_size.height() * scale)))
     qimg = doc.render(page_idx, QSize(w_px, h_px))
     qimg = qimg.convertToFormat(QImage.Format_RGBA8888)
     ptr = qimg.constBits()
-    arr = np.frombuffer(ptr, dtype=np.uint8).reshape((qimg.height(), qimg.bytesPerLine()))
-    arr = arr[:, : qimg.width() * 4].reshape((qimg.height(), qimg.width(), 4))
-    rgba = Image.fromarray(arr, mode="RGBA")
+    if np is not None:
+        arr = np.frombuffer(ptr, dtype=np.uint8).reshape((qimg.height(), qimg.bytesPerLine()))
+        arr = arr[:, : qimg.width() * 4].reshape((qimg.height(), qimg.width(), 4))
+        rgba = Image.fromarray(arr, mode="RGBA")
+    else:
+        raw_bytes = bytes(ptr[: qimg.height() * qimg.bytesPerLine()])
+        rgba = Image.frombytes("RGBA", (qimg.width(), qimg.height()), raw_bytes, "raw", "RGBA", qimg.bytesPerLine(), 1)
     bg = Image.new("RGB", rgba.size, (255, 255, 255))
     bg.paste(rgba, mask=rgba.split()[3])
     return bg
@@ -497,17 +692,18 @@ def smart_crop_slide(img: Image.Image, max_width_px: int = 1600) -> Tuple[Image.
     """
     Auto-detect dark vs light slide background, strip template margins/headers,
     crop tightly around meaningful content with clean padding, and cap width.
+    Safely guards tiny images (h < 40 or w < 40) and missing numpy.
     """
-    if np is None:
+    if np is None or img.height < 40 or img.width < 40:
         return cap_image_width(trim_near_white(img), max_width_px=max_width_px), "light"
 
-    arr = np.asarray(img, dtype=np.uint8)
+    arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
     h, w, _ = arr.shape
     luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
 
     samples = np.concatenate([
-        luma[int(h * 0.78):int(h * 0.94), :int(w * 0.08)].ravel(),
-        luma[int(h * 0.78):int(h * 0.94), int(w * 0.92):].ravel(),
+        luma[int(h * 0.78):int(h * 0.94), :max(1, int(w * 0.08))].ravel(),
+        luma[int(h * 0.78):int(h * 0.94), min(w - 1, int(w * 0.92)):].ravel(),
         luma[int(h * 0.25):int(h * 0.75), :max(4, int(w * 0.03))].ravel(),
     ])
     bg_luma = float(np.median(samples)) if samples.size else 255.0
@@ -521,10 +717,11 @@ def smart_crop_slide(img: Image.Image, max_width_px: int = 1600) -> Tuple[Image.
 
     row_density = mask.mean(axis=1)
     top_cut = 0
-    top_band_limit = int(h * 0.09)
-    blank_rows = np.where(row_density[:top_band_limit + 10] < 0.02)[0]
+    top_band_limit = min(h - 1, int(h * 0.09))
+    top_scan_end = min(h, top_band_limit + 10)
+    blank_rows = np.where(row_density[:top_scan_end] < 0.02)[0]
     if blank_rows.size > 0 and blank_rows[-1] >= int(h * 0.02):
-        for r in range(int(h * 0.03), top_band_limit + 8):
+        for r in range(int(h * 0.03), min(h, top_band_limit + 8)):
             if row_density[r] < 0.015:
                 top_cut = r
 
@@ -532,8 +729,9 @@ def smart_crop_slide(img: Image.Image, max_width_px: int = 1600) -> Tuple[Image.
     if top_cut > 0:
         active[:top_cut, :] = False
 
-    bot_band = int(h * 0.97)
-    if row_density[bot_band:].max() < 0.05:
+    bot_band = min(h - 1, int(h * 0.97))
+    bot_slice = row_density[bot_band:]
+    if bot_slice.size > 0 and bot_slice.max() < 0.05:
         active[bot_band:, :] = False
 
     ys, xs = np.where(active)
@@ -552,50 +750,6 @@ def smart_crop_slide(img: Image.Image, max_width_px: int = 1600) -> Tuple[Image.
             cropped = img.crop((x1, y1, x2, y2))
 
     return cap_image_width(cropped, max_width_px=max_width_px), theme
-
-
-def make_strip(
-    img_paths: List[Path],
-    out_path: Path,
-    labels: Optional[List[str]] = None,
-    max_cols: int = 3,
-    cell_w: int = 560,
-) -> Path:
-    """Stitch ordered key animation frames horizontally / in compact grid with step badges."""
-    imgs = [Image.open(p).convert("RGB") for p in img_paths]
-    cols = min(max_cols, max(1, len(imgs)))
-    rows = (len(imgs) + cols - 1) // cols
-    gap = 16
-    pad = 18
-    head_h = 34
-    cell_h = max(int(cell_w * 0.62), max(int(im.height * (cell_w / im.width)) for im in imgs))
-    cell_h = min(cell_h, 520)
-
-    canvas_w = pad * 2 + cols * cell_w + (cols - 1) * gap
-    canvas_h = pad * 2 + rows * (cell_h + head_h) + (rows - 1) * gap
-    canvas = Image.new("RGB", (canvas_w, canvas_h), (248, 250, 252))
-    draw = ImageDraw.Draw(canvas)
-    font = load_pil_font(18)
-
-    for idx, im in enumerate(imgs):
-        r, c = divmod(idx, cols)
-        x0 = pad + c * (cell_w + gap)
-        y0 = pad + r * (cell_h + head_h + gap)
-        draw.rectangle([x0, y0, x0 + cell_w, y0 + head_h], fill=(15, 118, 110))
-        lbl = labels[idx] if labels and idx < len(labels) else f"Step {idx + 1}: {img_paths[idx].stem}"
-        draw.text((x0 + 10, y0 + 6), lbl[:52], fill=(255, 255, 255), font=font)
-
-        scale = min((cell_w - 8) / im.width, (cell_h - 8) / im.height)
-        nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
-        resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
-        draw.rectangle([x0, y0 + head_h, x0 + cell_w, y0 + head_h + cell_h], fill=(255, 255, 255), outline=(203, 213, 225))
-        px = x0 + (cell_w - nw) // 2
-        py = y0 + head_h + (cell_h - nh) // 2
-        canvas.paste(resized, (px, py))
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_path, format="PNG", optimize=True)
-    return out_path
 
 
 def make_review_sheets(
@@ -624,51 +778,26 @@ def make_review_sheets(
             cell_w, cell_h = 560, 360
         else:
             cell_w, cell_h = 760, 480
-    is_3x3 = (cols >= 3 or rows >= 3)
-    font = load_pil_font(16 if is_3x3 else 18)
-    header_h = 30 if is_3x3 else 34
-    per_sheet = cols * rows
-    sheet_paths: List[Path] = []
-    gap = 18
-    pad = 20
+    is_3x3 = cols >= 3 or rows >= 3
     fmt = img_format.lower()
     ext = "jpg" if fmt == "jpg" else "png"
 
-    for s_idx in range(0, len(items), per_sheet):
-        chunk = items[s_idx : s_idx + per_sheet]
-        cw = pad * 2 + cols * cell_w + (cols - 1) * gap
-        ch = pad * 2 + rows * (cell_h + header_h) + (rows - 1) * gap
-        canvas = Image.new("RGB", (cw, ch), (241, 245, 249))
-        draw = ImageDraw.Draw(canvas)
-
-        for i, (img_path, label) in enumerate(chunk):
-            r, c = divmod(i, cols)
-            x0 = pad + c * (cell_w + gap)
-            y0 = pad + r * (cell_h + header_h + gap)
-            draw.rectangle([x0, y0, x0 + cell_w, y0 + header_h], fill=(30, 41, 59))
-            draw.text((x0 + 10, y0 + 5), label[: (64 if is_3x3 else 88)], fill=(255, 255, 255), font=font)
-            draw.rectangle(
-                [x0, y0 + header_h, x0 + cell_w, y0 + header_h + cell_h],
-                fill=(255, 255, 255),
-                outline=(148, 163, 184),
-            )
-            try:
-                im = Image.open(img_path).convert("RGB")
-                sc = min((cell_w - 10) / im.width, (cell_h - 10) / im.height)
-                nw, nh = max(1, int(im.width * sc)), max(1, int(im.height * sc))
-                im = im.resize((nw, nh), Image.Resampling.LANCZOS)
-                canvas.paste(im, (x0 + (cell_w - nw) // 2, y0 + header_h + (cell_h - nh) // 2))
-            except Exception as exc:
-                draw.text((x0 + 20, y0 + header_h + 20), f"Load Error: {exc}", fill=(220, 38, 38), font=font)
-
-        sheet_num = s_idx // per_sheet + 1
-        sp = out_dir / f"{prefix}_sheet_{sheet_num:02d}.{ext}"
-        if fmt == "jpg":
-            canvas.save(sp, format="JPEG", quality=85, optimize=True)
-        else:
-            canvas.save(sp, format="PNG", optimize=True)
-        sheet_paths.append(sp)
-    return sheet_paths
+    return make_contact_sheets(
+        items,
+        lambda page_no, _tot: out_dir / f"{prefix}_sheet_{page_no:02d}.{ext}",
+        cols=cols,
+        rows=rows,
+        cell_w=cell_w,
+        cell_h=cell_h,
+        header_fill=(30, 41, 59),
+        header_h=30 if is_3x3 else 34,
+        font_size=16 if is_3x3 else 18,
+        label_limit=64 if is_3x3 else 88,
+        gap=18,
+        pad=20,
+        quality=85,
+        shrink_last_sheet=False,
+    )
 
 
 def split_chapter_into_shards(
@@ -676,15 +805,38 @@ def split_chapter_into_shards(
     max_pdfs: int = 4,
     max_pages: int = 60,
 ) -> List[List[Dict[str, Any]]]:
-    """Greedily group consecutive PDFs into shards bounded by max_pdfs and max_pages."""
+    """
+    Group consecutive PDFs into shards bounded by `max_pdfs` and `max_pages`.
+    If a single PDF exceeds `max_pages`, automatically splits it into intra-PDF
+    page-range slices so no shard ever exceeds `max_pages`.
+    """
     if not raw_docs:
         return []
     max_pdfs = max(1, int(max_pdfs))
     max_pages = max(1, int(max_pages))
+
+    normalized_docs: List[Dict[str, Any]] = []
+    for doc in raw_docs:
+        slides = list(doc.get("slides", []) or [])
+        total_p = int(doc.get("pages", len(slides)) or 0)
+        if len(slides) > max_pages:
+            for start in range(0, len(slides), max_pages):
+                chunk_slides = slides[start : start + max_pages]
+                p_first = int(chunk_slides[0].get("page", start + 1))
+                p_last = int(chunk_slides[-1].get("page", start + len(chunk_slides)))
+                sliced = dict(doc)
+                sliced["slides"] = chunk_slides
+                sliced["pages"] = len(chunk_slides)
+                sliced["page_range"] = [p_first, p_last]
+                sliced["source_pages_total"] = total_p
+                normalized_docs.append(sliced)
+        else:
+            normalized_docs.append(doc)
+
     shards: List[List[Dict[str, Any]]] = []
     cur: List[Dict[str, Any]] = []
     cur_pages = 0
-    for doc in raw_docs:
+    for doc in normalized_docs:
         doc_pages = int(doc.get("pages", len(doc.get("slides", []))) or 0)
         if cur and (len(cur) >= max_pdfs or cur_pages + doc_pages > max_pages):
             shards.append(cur)
@@ -706,23 +858,64 @@ def _format_shard_id(ch_key: str, shard_idx: int, total_shards: int) -> str:
     return f"ch{ch_key}_s{shard_idx + 1}"
 
 
-def _rel_to_workspace(p: Path, workspace: Path) -> str:
-    try:
-        return p.relative_to(workspace).as_posix()
-    except ValueError:
-        return p.as_posix()
+_RE_SLIDE_NUM_LINE = re.compile(
+    r"^\s*(?:[-—·]*\s*\d{1,3}\s*[-—·]*|\d{1,3}\s*/\s*\d{1,3}|[Pp]\.?\s*\d{1,3}|第\s*\d{1,3}\s*页)\s*$"
+)
+
+
+def _norm_slide_lines_for_folding(text: str) -> List[str]:
+    out: List[str] = []
+    for ln in (text or "").splitlines():
+        s = re.sub(r"\s+", " ", ln).strip()
+        if not s or _RE_SLIDE_NUM_LINE.match(s):
+            continue
+        out.append(s)
+    return out
+
+
+def _slide_fig_signatures(slide: Dict[str, Any], workspace: Path) -> Set[str]:
+    """Return content/xref-based figure signatures rather than page-numbered filenames."""
+    sigs: Set[str] = set()
+    precomputed = slide.get("figure_hashes")
+    if isinstance(precomputed, list) and precomputed:
+        for h in precomputed:
+            if h:
+                sigs.add(str(h))
+        return sigs
+    for fig_rel in (slide.get("extracted_figures") or []):
+        fp = workspace / str(fig_rel)
+        if fp.exists() and fp.is_file():
+            try:
+                sigs.add("sha1:" + hashlib.sha1(fp.read_bytes()).hexdigest()[:16])
+                continue
+            except Exception:
+                pass
+        sigs.add(str(fig_rel))
+    return sigs
 
 
 def build_compact_shard_text(
     shard_docs: List[Dict[str, Any]],
     workspace: Path,
 ) -> Tuple[str, int]:
-    """Build ultra-compact plain text for a shard with animation-build prefix folding."""
+    """
+    Build ultra-compact plain text for a shard with safe animation-build prefix folding:
+    - Compares figures by content hash / xref instead of page-numbered filenames
+    - Strips standalone slide-number noise lines before subset check
+    - Never folds single-line section dividers
+    - Never folds slides that carry unique red/underline emphasis cues absent from next slide
+    """
     out_lines: List[str] = []
     anim_folded = 0
 
     for doc in shard_docs:
-        out_lines.append(f"=== {doc['file']} ({doc['pages']}页) ===")
+        pr = doc.get("page_range")
+        if isinstance(pr, list) and len(pr) == 2 and doc.get("source_pages_total"):
+            out_lines.append(
+                f"=== {doc['file']} (P{pr[0]}-P{pr[1]} / 共{doc['source_pages_total']}页) ==="
+            )
+        else:
+            out_lines.append(f"=== {doc['file']} ({doc['pages']}页) ===")
         slides = doc.get("slides", [])
         n_slides = len(slides)
         for i, slide in enumerate(slides):
@@ -733,14 +926,27 @@ def build_compact_shard_text(
             if i + 1 < n_slides:
                 next_slide = slides[i + 1]
                 next_p_no = next_slide.get("page", i + 2)
-                lines_next = [ln.strip() for ln in (next_slide.get("text") or "").splitlines() if ln.strip()]
-                figs_next = set(next_slide.get("extracted_figures") or [])
-                set_i = set(lines_i)
-                set_next = set(lines_next)
-                if set_i and set_i < set_next and (not figs_i or set(figs_i).issubset(figs_next)):
-                    out_lines.append(f"[P{p_no}] (动画展开，完整见P{next_p_no})")
-                    anim_folded += 1
-                    continue
+                norm_i = _norm_slide_lines_for_folding(slide.get("text") or "")
+                norm_next = _norm_slide_lines_for_folding(next_slide.get("text") or "")
+                set_i = set(norm_i)
+                set_next = set(norm_next)
+                is_divider = len(norm_i) < 2 or sum(len(x) for x in norm_i) < 15
+
+                if not is_divider and set_i and set_i < set_next:
+                    sigs_i = _slide_fig_signatures(slide, workspace)
+                    sigs_next = _slide_fig_signatures(next_slide, workspace)
+                    figs_ok = (not sigs_i) or sigs_i.issubset(sigs_next)
+
+                    red_i = set(dedup_phrases(list(slide.get("red_spans") or []), max_items=12))
+                    red_next = set(dedup_phrases(list(next_slide.get("red_spans") or []), max_items=12))
+                    ul_i = set(dedup_phrases(list(slide.get("underline_spans") or []), max_items=12))
+                    ul_next = set(dedup_phrases(list(next_slide.get("underline_spans") or []), max_items=12))
+                    cues_preserved = red_i.issubset(red_next) and ul_i.issubset(ul_next)
+
+                    if figs_ok and cues_preserved:
+                        out_lines.append(f"[P{p_no}] (动画展开，完整见P{next_p_no})")
+                        anim_folded += 1
+                        continue
 
             norm_text = "\n".join(lines_i)
             out_lines.append(f"[P{p_no}] {norm_text}" if norm_text else f"[P{p_no}]")
@@ -776,24 +982,6 @@ def build_compact_shard_text(
     return "\n".join(out_lines).rstrip() + "\n", anim_folded
 
 
-def load_build_state(meta_dir: Path) -> Dict[str, Any]:
-    state_file = meta_dir / "build_state.json"
-    if state_file.exists():
-        try:
-            return json.loads(state_file.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {"updated_at": now_iso(), "prep": {}, "validation": {}, "compiled": {}}
-
-
-def save_build_state(meta_dir: Path, state: Dict[str, Any]) -> None:
-    meta_dir.mkdir(parents=True, exist_ok=True)
-    state["updated_at"] = now_iso()
-    (meta_dir / "build_state.json").write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-
-
 def _scan_pdf_meta(pdf_path: Path) -> Tuple[int, str, str]:
     """Return (page_count, first_line, status)."""
     if fitz is not None:
@@ -826,6 +1014,37 @@ def _scan_pdf_meta(pdf_path: Path) -> Tuple[int, str, str]:
     return cnt, first_line, "ok" if cnt > 0 else f"load_error:{err}"
 
 
+def _render_single_page_on_demand(pdf_path: Path, p_no: int, out_png: Path, scale: float = 2.0) -> Optional[Path]:
+    """Render one specific 1-based page on-demand (used by --anim-config in curated mode)."""
+    if not pdf_path.exists() or p_no <= 0:
+        return None
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    if fitz is not None:
+        doc = fitz.open(str(pdf_path))
+        try:
+            if p_no > len(doc):
+                return None
+            pil_img = render_page_fitz_pil(doc[p_no - 1], scale=scale)
+            cropped, _ = smart_crop_slide(pil_img)
+            cropped.save(out_png, format="PNG", optimize=True)
+            return out_png
+        finally:
+            doc.close()
+    if _QT_AVAILABLE:
+        init_qt_app()
+        doc = QPdfDocument()
+        try:
+            if doc.load(str(pdf_path)) != QPdfDocument.Error.None_ or p_no > doc.pageCount():
+                return None
+            pil_img = render_page_qt_pil(doc, p_no - 1, scale=scale)
+            cropped, _ = smart_crop_slide(pil_img)
+            cropped.save(out_png, format="PNG", optimize=True)
+            return out_png
+        finally:
+            doc.close()
+    return None
+
+
 def _extract_pdf_with_fitz(
     pdf_path: Path,
     rel_file: str,
@@ -838,18 +1057,17 @@ def _extract_pdf_with_fitz(
     ch_curated_rel: List[str],
     page_img_lookup: Dict[Tuple[str, int], Path],
     review_inputs: List[Tuple[Path, str]],
+    page_review_map: Optional[Dict[int, List[Tuple[Path, str]]]] = None,
 ) -> List[Dict[str, Any]]:
     doc = fitz.open(str(pdf_path))
     total_pages = len(doc)
 
-    # Pass 1: Identify repeated template image xrefs (>=3 pages) and repeated header/footer text lines
-    xref_pages: Dict[int, Set[int]] = {}
+    # Pass 1: Identify constrained repeated template xrefs and repeated header/footer text lines
+    repeated_xrefs = _detect_repeated_template_xrefs(doc)
     line_pages: Dict[str, Set[int]] = {}
     for p_idx in range(total_pages):
         pg = doc[p_idx]
         ph = max(1.0, float(pg.rect.height))
-        for img_rec in pg.get_images(full=True):
-            xref_pages.setdefault(int(img_rec[0]), set()).add(p_idx + 1)
         td = pg.get_text("dict")
         for block in td.get("blocks", []):
             if block.get("type") != 0:
@@ -866,7 +1084,6 @@ def _extract_pdf_with_fitz(
                 if 2 <= len(s) <= 45:
                     line_pages.setdefault(s, set()).add(p_idx + 1)
 
-    repeated_xrefs = {x for x, pgs in xref_pages.items() if len(pgs) >= 3}
     repeated_lines = {t for t, pgs in line_pages.items() if len(pgs) >= max(3, int(total_pages * 0.25))}
 
     pages_data: List[Dict[str, Any]] = []
@@ -874,6 +1091,8 @@ def _extract_pdf_with_fitz(
         p_no = p_idx + 1
         page = doc[p_idx]
         ph = max(1.0, float(page.rect.height))
+        # Scale title font-size threshold proportionally to page height (20pt @ 540pt, 40pt @ 1080pt)
+        title_font_thresh = max(18.0, ph * (20.0 / 540.0))
         underline_segs = collect_underline_segments(page)
 
         lines_out: List[str] = []
@@ -922,8 +1141,8 @@ def _extract_pdf_with_fitz(
                     is_ul = span_is_underlined(bbox, underline_segs, page_spans) if len(raw_bbox) == 4 else False
                     clean_s = stxt.strip()
                     char_len = len("".join(clean_s.split()))
-                    in_title_or_header = (font_size >= 20.0) or (len(raw_bbox) == 4 and bbox[1] < ph * 0.16)
-                    in_body_band = (font_size < 20.0) and (len(raw_bbox) == 4 and ph * 0.16 <= bbox[1] <= ph * 0.90)
+                    in_title_or_header = (font_size >= title_font_thresh) or (len(raw_bbox) == 4 and bbox[1] < ph * 0.16)
+                    in_body_band = (font_size < title_font_thresh) and (len(raw_bbox) == 4 and ph * 0.16 <= bbox[1] <= ph * 0.90)
                     if in_body_band:
                         body_chars_total += char_len
                         if is_bold:
@@ -935,7 +1154,8 @@ def _extract_pdf_with_fitz(
                     if is_ul:
                         underline_spans.append(clean_s)
                 joined = "".join(pieces).strip()
-                if joined and joined not in repeated_lines:
+                joined_norm = re.sub(r"\s+", " ", joined).strip()
+                if joined_norm and joined_norm not in repeated_lines:
                     lines_out.append(joined)
 
         if body_chars_total >= 30 and (body_chars_bold / body_chars_total) > 0.60:
@@ -944,8 +1164,8 @@ def _extract_pdf_with_fitz(
         full_text = "\n".join(lines_out).strip()
         text_char_count = len("".join(full_text.split()))
 
-        # Detect meaningful embedded raster images first (preferred: clean cropped local figures)
         extracted_figs: List[str] = []
+        figure_hashes: List[str] = []
         seen_xrefs_on_page: Set[int] = set()
         img_infos = page.get_image_info(xrefs=True)
         fig_seq = 0
@@ -960,10 +1180,14 @@ def _extract_pdf_with_fitz(
             fig_seq += 1
             out_fig = ch_assets_dir / f"{slug}_p{p_no:03d}_fig{fig_seq}.png"
             cropped_im.save(out_fig, format="PNG", optimize=True)
-            rel_fig = out_fig.relative_to(workspace).as_posix()
+            rel_fig = _rel_to_workspace(out_fig, workspace)
             extracted_figs.append(rel_fig)
+            figure_hashes.append(f"xref:{xref}")
             ch_curated_rel.append(rel_fig)
-            review_inputs.append((out_fig, f"{rel_fig} ({rel_file} P{p_no} 局部图{fig_seq})"))
+            rev_entry = (out_fig, f"{rel_fig} ({rel_file} P{p_no} 局部图{fig_seq})")
+            review_inputs.append(rev_entry)
+            if page_review_map is not None:
+                page_review_map.setdefault(p_no, []).append(rev_entry)
 
         figure_kind = "embedded_crop" if extracted_figs else "none"
         has_visual = bool(extracted_figs)
@@ -971,7 +1195,7 @@ def _extract_pdf_with_fitz(
         theme = "light"
         img_size = [0, 0]
 
-        need_full_slide = (assets_mode == "all")
+        need_full_slide = assets_mode == "all"
         is_vec_page = (not extracted_figs) and looks_like_vector_diagram_page(page, text_char_count)
         if is_vec_page:
             has_visual = True
@@ -983,17 +1207,24 @@ def _extract_pdf_with_fitz(
             cropped_slide, theme = smart_crop_slide(pil_img)
             out_png = ch_assets_dir / f"{slug}_p{p_no:03d}.png"
             cropped_slide.save(out_png, format="PNG", optimize=True)
-            slide_rel_png = out_png.relative_to(workspace).as_posix()
+            slide_rel_png = _rel_to_workspace(out_png, workspace)
             img_size = [cropped_slide.width, cropped_slide.height]
             ch_slides_rel.append(slide_rel_png)
             page_img_lookup[(rel_file, p_no)] = out_png
             page_img_lookup[(pdf_path.name, p_no)] = out_png
             if is_vec_page:
                 extracted_figs.append(slide_rel_png)
+                figure_hashes.append("sha1:" + hashlib.sha1(out_png.read_bytes()).hexdigest()[:16])
                 ch_curated_rel.append(slide_rel_png)
-                review_inputs.append((out_png, f"{slide_rel_png} ({rel_file} P{p_no} 矢量图示页)"))
+                rev_entry = (out_png, f"{slide_rel_png} ({rel_file} P{p_no} 矢量图示页)")
+                review_inputs.append(rev_entry)
+                if page_review_map is not None:
+                    page_review_map.setdefault(p_no, []).append(rev_entry)
             elif assets_mode == "all" and not extracted_figs:
-                review_inputs.append((out_png, f"{slide_rel_png} ({rel_file} P{p_no})"))
+                rev_entry = (out_png, f"{slide_rel_png} ({rel_file} P{p_no})")
+                review_inputs.append(rev_entry)
+                if page_review_map is not None:
+                    page_review_map.setdefault(p_no, []).append(rev_entry)
 
         if extracted_figs and img_size == [0, 0]:
             try:
@@ -1006,6 +1237,7 @@ def _extract_pdf_with_fitz(
             "page": p_no,
             "image": extracted_figs[0] if extracted_figs else slide_rel_png,
             "extracted_figures": extracted_figs,
+            "figure_hashes": figure_hashes,
             "has_visual_figure": has_visual,
             "figure_kind": figure_kind,
             "theme": theme,
@@ -1031,6 +1263,7 @@ def _extract_pdf_with_qt(
     ch_curated_rel: List[str],
     page_img_lookup: Dict[Tuple[str, int], Path],
     review_inputs: List[Tuple[Path, str]],
+    page_review_map: Optional[Dict[int, List[Tuple[Path, str]]]] = None,
 ) -> List[Dict[str, Any]]:
     init_qt_app()
     doc = QPdfDocument()
@@ -1047,16 +1280,20 @@ def _extract_pdf_with_qt(
         cropped, theme = smart_crop_slide(pil_img)
         out_png = ch_assets_dir / f"{slug}_p{p_no:03d}.png"
         cropped.save(out_png, format="PNG", optimize=True)
-        rel_png = out_png.relative_to(workspace).as_posix()
+        rel_png = _rel_to_workspace(out_png, workspace)
         ch_slides_rel.append(rel_png)
         ch_curated_rel.append(rel_png)
         page_img_lookup[(rel_file, p_no)] = out_png
         page_img_lookup[(pdf_path.name, p_no)] = out_png
-        review_inputs.append((out_png, f"{rel_png} ({rel_file} P{p_no})"))
+        rev_entry = (out_png, f"{rel_png} ({rel_file} P{p_no})")
+        review_inputs.append(rev_entry)
+        if page_review_map is not None:
+            page_review_map.setdefault(p_no, []).append(rev_entry)
         pages_data.append({
             "page": p_no,
             "image": rel_png,
             "extracted_figures": [rel_png],
+            "figure_hashes": ["sha1:" + hashlib.sha1(out_png.read_bytes()).hexdigest()[:16]],
             "has_visual_figure": True,
             "figure_kind": "qt_slide",
             "theme": theme,
@@ -1070,22 +1307,71 @@ def _extract_pdf_with_qt(
     return pages_data
 
 
+def _compute_chapter_fingerprint(
+    items: Sequence[Dict[str, Any]],
+    workspace: Path,
+    args: argparse.Namespace,
+    anim_specs: Any,
+) -> str:
+    payload: Dict[str, Any] = {
+        "assets_mode": args.assets_mode,
+        "scale": float(args.scale),
+        "shard_max_pdfs": int(args.shard_max_pdfs),
+        "shard_max_pages": int(args.shard_max_pages),
+        "review_grid": args.review_grid,
+        "review_format": args.review_format,
+        "anim_specs": anim_specs,
+        "files": [],
+    }
+    for it in sorted(items, key=lambda x: str(x.get("file", ""))):
+        p = Path(it.get("abs_path") or (workspace / it["file"]))
+        st = p.stat() if p.exists() else None
+        payload["files"].append([
+            it["file"],
+            st.st_size if st else -1,
+            st.st_mtime_ns if st else -1,
+        ])
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _purge_stale_chapter_outputs(shards_dir: Path, review_dir: Path, ch_key: str) -> None:
+    """Remove stale shard text files and review contact sheets for chapter `ch_key` before re-extraction."""
+    shard_re = re.compile(rf"^ch{re.escape(ch_key)}(?:[a-z]|_s\d+)?\.txt$")
+    sheet_re = re.compile(rf"^ch{re.escape(ch_key)}(?:[a-z]|_s\d+)?_sheet_\d+\.(?:jpg|png)$", re.IGNORECASE)
+    if shards_dir.exists():
+        for p in shards_dir.iterdir():
+            if p.is_file() and shard_re.match(p.name):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    if review_dir.exists():
+        for p in review_dir.iterdir():
+            if p.is_file() and sheet_re.match(p.name):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Preprocess course PDF slides into curated figures, emphasis cues & text JSON.")
-    parser.add_argument("--workspace", default=".", help="Workspace root directory containing PDF slides.")
+    parser = argparse.ArgumentParser(description="Preprocess course PDF/PPT slides into curated figures, emphasis cues & compact shards (v4.5).")
+    parser.add_argument("--workspace", default=".", help="Workspace root directory containing PDF/PPT slides.")
     parser.add_argument("--meta-dir", default="", help="Temp metadata output dir (default: <workspace>/.tmp/notes_build).")
     parser.add_argument("--assets-dir", default="", help="Extracted assets dir (default: <workspace>/assets).")
     parser.add_argument("--pattern", default="*.pdf", help="Filename glob filter for PDF discovery.")
     parser.add_argument("--recursive", action="store_true", default=True, help="Search subdirectories recursively.")
     parser.add_argument("--no-recursive", action="store_false", dest="recursive", help="Disable recursive search.")
     parser.add_argument("--index-only", action="store_true", help="Scan inventory and page counts only without extracting images.")
+    parser.add_argument("--auto-convert-ppt", action="store_true", help="Auto-convert discovered .ppt/.pptx files into <meta-dir>/converted_pdfs/ before extraction.")
     parser.add_argument("--chapters", default="", help="Optional chapter filter e.g. '1,2,4' or '1-3'.")
     parser.add_argument("--scale", type=float, default=2.0, help="PDF render DPI scale factor (default 2.0).")
     parser.add_argument(
         "--assets-mode",
         choices=("curated", "all"),
         default="curated",
-        help="curated (v4 default): extract only meaningful embedded/vector figures; all: crop every slide.",
+        help="curated (default): extract only meaningful embedded/vector figures; all: crop every slide.",
     )
     parser.add_argument("--anim-config", default="", help="Optional JSON defining animation strip groups.")
     parser.add_argument(
@@ -1102,7 +1388,7 @@ def main() -> int:
     )
     parser.add_argument("--shard-max-pdfs", type=int, default=4, help="Max PDFs per chapter shard (default: 4).")
     parser.add_argument("--shard-max-pages", type=int, default=60, help="Max pages per chapter shard (default: 60).")
-    parser.add_argument("--force", action="store_true", help="Re-extract chapters even if already cached in build_state.")
+    parser.add_argument("--force", action="store_true", help="Re-extract chapters even if already cached in build_state (purges stale shards).")
     parser.add_argument("--strip-legacy-dir", default="", help="Strip inline Base64 data URIs from legacy ch*.json in this dir into <meta-dir>/legacy_stripped/.")
     parser.add_argument("--strip-only", action="store_true", help="Exit immediately after --strip-legacy-dir without scanning/extracting PDFs.")
     args = parser.parse_args()
@@ -1127,17 +1413,48 @@ def main() -> int:
         print("[ERROR] --strip-only 需配合 --strip-legacy-dir 使用。")
         return 1
 
-    pdf_files, ppt_files = discover_source_files(workspace, args.pattern, args.recursive)
-    if ppt_files and not pdf_files:
+    state = load_build_state(meta_dir)
+    compiled_splits = set(state.get("compiled", {}).get("split_chapters") or [])
+    pdf_files, ppt_files = discover_source_files(
+        workspace, args.pattern, args.recursive, excluded_rel_paths=compiled_splits
+    )
+
+    # Track logical display relative path -> actual PDF path on disk (supports converted_pdfs outside source tree)
+    pdf_records: List[Tuple[Path, str]] = [(p, _rel_to_workspace(p, workspace)) for p in pdf_files]
+
+    if ppt_files and args.auto_convert_ppt:
+        existing_stems = {p.with_suffix("").relative_to(workspace).as_posix().lower() for p in pdf_files}
+        to_convert = [
+            pp
+            for pp in ppt_files
+            if pp.with_suffix("").relative_to(workspace).as_posix().lower() not in existing_stems
+        ]
+        if to_convert:
+            conv_root = meta_dir / "converted_pdfs"
+            converted_pdfs, conv_failures = convert_ppts_to_pdf(
+                to_convert, workspace, conv_root, force=args.force
+            )
+            for cp in converted_pdfs:
+                try:
+                    logical_rel = cp.resolve().relative_to(conv_root.resolve()).as_posix()
+                except ValueError:
+                    logical_rel = _rel_to_workspace(cp, workspace)
+                pdf_records.append((cp, logical_rel))
+            pdf_records.sort(key=lambda pair: natural_sort_key(pair[1]))
+            if conv_failures and not pdf_records:
+                print("[ERROR] 所有 .ppt/.pptx 自动转 PDF 均失败。")
+                return 2
+
+    if ppt_files and not pdf_records:
         print("[NOTICE] 未发现 PDF 课件，但检测到以下 .ppt/.pptx 文件：")
         for pp in ppt_files[:20]:
-            print(f"  - {pp.relative_to(workspace)}")
-        print("建议先批量导出为 PDF 后重新运行 prep_slides.py（可调用本机 PowerPoint/WPS 批量另存为 PDF）。")
+            print(f"  - {_rel_to_workspace(pp, workspace)}")
+        print("可加传 --auto-convert-ppt 自动调用 PowerPoint/WPS/LibreOffice 转为 PDF，或先手动导出 PDF 后重试。")
         return 2
-    if ppt_files and pdf_files:
-        print(f"[INFO] 发现 {len(pdf_files)} 份 PDF 课件（另有 {len(ppt_files)} 份 .ppt/.pptx 文件，本次以 PDF 为主）。")
+    if ppt_files and pdf_records:
+        print(f"[INFO] 发现 {len(pdf_records)} 份 PDF 课件（另有 {len(ppt_files)} 份 .ppt/.pptx 文件，本次以 PDF 为主）。")
 
-    if not pdf_files:
+    if not pdf_records:
         print(f"[ERROR] 在 {workspace} 未找到任何可用的 PDF 课件。")
         return 1
 
@@ -1152,14 +1469,14 @@ def main() -> int:
     grouped_pdfs: Dict[int, List[Dict[str, Any]]] = {}
     total_pages = 0
 
-    for idx, pdf_path in enumerate(pdf_files, 1):
-        rel = pdf_path.relative_to(workspace).as_posix()
-        ch_num = infer_chapter_num(rel, fallback=1 if len(pdf_files) == 1 else idx)
+    for idx, (pdf_path, rel) in enumerate(pdf_records, 1):
+        ch_num = infer_chapter_num(rel, fallback=1 if len(pdf_records) == 1 else idx)
         page_cnt, first_line, status = _scan_pdf_meta(pdf_path)
 
         item = {
             "chapter_num": ch_num,
             "file": rel,
+            "abs_path": str(pdf_path.resolve()),
             "pages": page_cnt,
             "first_line": first_line,
             "status": status,
@@ -1173,24 +1490,24 @@ def main() -> int:
         "workspace": str(workspace),
         "engine": engine_name,
         "assets_mode": args.assets_mode,
-        "total_pdfs": len(pdf_files),
+        "total_pdfs": len(pdf_records),
         "total_pages": total_pages,
-        "chapters": {str(k): v for k, v in sorted(grouped_pdfs.items())},
-        "files": inventory_items,
+        "chapters": {
+            str(k): [{kk: vv for kk, vv in it.items() if kk != "abs_path"} for it in v]
+            for k, v in sorted(grouped_pdfs.items())
+        },
+        "files": [{kk: vv for kk, vv in it.items() if kk != "abs_path"} for it in inventory_items],
     }
     meta_dir.mkdir(parents=True, exist_ok=True)
-    (meta_dir / "inventory_summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    atomic_write_json(meta_dir / "inventory_summary.json", summary, indent=2)
 
-    state = load_build_state(meta_dir)
     state.setdefault("prep", {})["inventory"] = str(meta_dir / "inventory_summary.json")
-    state["prep"]["total_pdfs"] = len(pdf_files)
+    state["prep"]["total_pdfs"] = len(pdf_records)
     state["prep"]["total_pages"] = total_pages
     state["prep"]["assets_mode"] = args.assets_mode
     save_build_state(meta_dir, state)
 
-    print(f"=== 课件目录扫描完成：共 {len(pdf_files)} 份 PDF，合计 {total_pages} 页，归为 {len(grouped_pdfs)} 章 ===")
+    print(f"=== 课件目录扫描完成：共 {len(pdf_records)} 份 PDF，合计 {total_pages} 页，归为 {len(grouped_pdfs)} 章 ===")
     for ch_num, items in sorted(grouped_pdfs.items()):
         ch_pages = sum(x["pages"] for x in items)
         print(f"  第 {ch_num:02d} 章: {len(items)} 份课件, {ch_pages} 页 -> {[x['file'] for x in items]}")
@@ -1200,8 +1517,16 @@ def main() -> int:
         return 0
 
     anim_cfg: Dict[str, Any] = {}
-    if args.anim_config and Path(args.anim_config).exists():
-        anim_cfg = json.loads(Path(args.anim_config).read_text(encoding="utf-8"))
+    if args.anim_config:
+        anim_path = Path(args.anim_config)
+        if not anim_path.exists() and not anim_path.is_absolute():
+            cand_anim = workspace / anim_path
+            if cand_anim.exists():
+                anim_path = cand_anim
+        if anim_path.exists():
+            anim_cfg = json.loads(anim_path.read_text(encoding="utf-8"))
+        else:
+            print(f"[WARN] 未找到 --anim-config 配置文件: {args.anim_config}", file=sys.stderr)
 
     manifest_path = meta_dir / "extracted_assets_manifest.json"
     if manifest_path.exists():
@@ -1211,6 +1536,7 @@ def main() -> int:
             manifest = {"chapters": {}}
     else:
         manifest = {"chapters": {}}
+    manifest.setdefault("chapters", {})
 
     raw_slides_dir = meta_dir / "raw_slides"
     review_dir = meta_dir / "review_sheets"
@@ -1234,17 +1560,21 @@ def main() -> int:
             continue
 
         ch_key = f"{ch_num:02d}"
+        ch_anim_specs = anim_cfg.get(ch_key, anim_cfg.get(str(ch_num), []))
+        ch_fingerprint = _compute_chapter_fingerprint(items, workspace, args, ch_anim_specs)
         raw_out = raw_slides_dir / f"ch{ch_key}.json"
         cached_ch = state.get("prep", {}).get("chapters", {}).get(str(ch_num), {})
         if (
             not args.force
             and cached_ch
-            and cached_ch.get("assets_mode") == args.assets_mode
+            and cached_ch.get("fingerprint") == ch_fingerprint
             and raw_out.exists()
             and str(ch_num) in shards_manifest.get("chapters", {})
         ):
-            print(f"[SKIP] 第 {ch_num:02d} 章已预处理（如需重跑请加 --force）。")
+            print(f"[SKIP] 第 {ch_num:02d} 章已预处理且输入/参数未变更（如需重跑请加 --force）。")
             continue
+
+        _purge_stale_chapter_outputs(shards_dir, review_dir, ch_key)
 
         ch_assets_dir = assets_dir / f"ch{ch_key}"
         ch_assets_dir.mkdir(parents=True, exist_ok=True)
@@ -1254,20 +1584,28 @@ def main() -> int:
         ch_strips_rel: List[str] = []
         review_inputs: List[Tuple[Path, str]] = []
         doc_review_inputs: Dict[str, List[Tuple[Path, str]]] = {}
+        doc_page_review_maps: Dict[str, Dict[int, List[Tuple[Path, str]]]] = {}
         strip_review_inputs: List[Tuple[Path, str]] = []
         raw_docs: List[Dict[str, Any]] = []
         page_img_lookup: Dict[Tuple[str, int], Path] = {}
+        file_path_lookup: Dict[str, Path] = {}
+        used_slugs: Set[str] = set()
         ch_total_pages = 0
         cand_visual_pages: List[int] = []
 
         for item in items:
-            pdf_path = workspace / item["file"]
-            slug = make_safe_slug(pdf_path.stem)
+            pdf_path = Path(item["abs_path"])
+            rel_file = item["file"]
+            file_path_lookup[rel_file] = pdf_path
+            file_path_lookup[rel_file.replace("\\", "/")] = pdf_path
+            file_path_lookup[pdf_path.name] = pdf_path
+            slug = make_unique_slug(pdf_path.stem, rel_file, used_slugs)
             per_doc_rev: List[Tuple[Path, str]] = []
+            per_page_rev: Dict[int, List[Tuple[Path, str]]] = {}
             if fitz is not None:
                 pages_data = _extract_pdf_with_fitz(
                     pdf_path,
-                    item["file"],
+                    rel_file,
                     slug,
                     ch_assets_dir,
                     workspace,
@@ -1277,11 +1615,12 @@ def main() -> int:
                     ch_curated_rel,
                     page_img_lookup,
                     per_doc_rev,
+                    page_review_map=per_page_rev,
                 )
             else:
                 pages_data = _extract_pdf_with_qt(
                     pdf_path,
-                    item["file"],
+                    rel_file,
                     slug,
                     ch_assets_dir,
                     workspace,
@@ -1290,26 +1629,44 @@ def main() -> int:
                     ch_curated_rel,
                     page_img_lookup,
                     per_doc_rev,
+                    page_review_map=per_page_rev,
                 )
-            doc_review_inputs[item["file"]] = per_doc_rev
+            doc_review_inputs[rel_file] = per_doc_rev
+            doc_page_review_maps[rel_file] = per_page_rev
             review_inputs.extend(per_doc_rev)
             ch_total_pages += len(pages_data)
             cand_visual_pages.extend(p["page"] for p in pages_data if p.get("has_visual_figure"))
             raw_docs.append({
-                "file": item["file"],
+                "file": rel_file,
                 "pages": len(pages_data),
                 "slides": pages_data,
             })
 
-        # Optional animation sequence strips
-        for idx_st, spec in enumerate(anim_cfg.get(ch_key, anim_cfg.get(str(ch_num), [])), 1):
-            src_name = spec.get("file", "")
-            page_list = spec.get("pages", [])
-            strip_name = spec.get("name", f"ch{ch_key}_strip_{idx_st:02d}.png")
+        # Animation sequence strips (renders target pages on-demand even in --assets-mode curated!)
+        anim_cache_dir = meta_dir / "_anim_frames" / f"ch{ch_key}"
+        for idx_st, spec in enumerate(ch_anim_specs, 1):
+            if not isinstance(spec, dict):
+                continue
+            src_name = str(spec.get("file", "") or "").replace("\\", "/").strip()
+            page_list = spec.get("pages", []) or []
+            strip_name = str(spec.get("name") or f"ch{ch_key}_strip_{idx_st:02d}.png")
             picked: List[Path] = []
             lbls: List[str] = []
-            for p_no in page_list:
-                found = page_img_lookup.get((src_name, int(p_no)))
+
+            src_pdf = (
+                file_path_lookup.get(src_name)
+                or file_path_lookup.get(Path(src_name).name)
+                or ((workspace / src_name) if src_name and (workspace / src_name).exists() else None)
+            )
+            for p_raw in page_list:
+                p_no = int(p_raw)
+                found = page_img_lookup.get((src_name, p_no)) or page_img_lookup.get((Path(src_name).name, p_no))
+                if (found is None or not found.exists()) and src_pdf is not None and src_pdf.exists():
+                    frame_png = anim_cache_dir / f"{make_safe_slug(src_pdf.stem)}_p{p_no:03d}.png"
+                    found = _render_single_page_on_demand(src_pdf, p_no, frame_png, scale=args.scale)
+                    if found is not None:
+                        page_img_lookup[(src_name, p_no)] = found
+                        page_img_lookup[(src_pdf.name, p_no)] = found
                 if found and found.exists():
                     picked.append(found)
                     lbls.append(f"{Path(src_name).stem} P{p_no}")
@@ -1337,7 +1694,13 @@ def main() -> int:
 
             shard_review_inputs: List[Tuple[Path, str]] = []
             for d in shard_docs:
-                shard_review_inputs.extend(doc_review_inputs.get(d["file"], []))
+                pr = d.get("page_range")
+                if isinstance(pr, list) and len(pr) == 2:
+                    pmap = doc_page_review_maps.get(d["file"], {})
+                    for pno_k in range(int(pr[0]), int(pr[1]) + 1):
+                        shard_review_inputs.extend(pmap.get(pno_k, []))
+                else:
+                    shard_review_inputs.extend(doc_review_inputs.get(d["file"], []))
             if s_idx == total_shards - 1 and strip_review_inputs:
                 shard_review_inputs.extend(strip_review_inputs)
 
@@ -1354,7 +1717,7 @@ def main() -> int:
                 for d in shard_docs
                 for s in d.get("slides", [])
             )
-            shard_entries.append({
+            shard_entry: Dict[str, Any] = {
                 "shard_id": shard_id,
                 "chapter_num": ch_num,
                 "files": [d["file"] for d in shard_docs],
@@ -1364,7 +1727,10 @@ def main() -> int:
                 "review_sheets": [_rel_to_workspace(s, workspace) for s in shard_sheets],
                 "anim_folded_pages": anim_folded,
                 "text_bytes": text_bytes,
-            })
+            }
+            if len(shard_docs) == 1 and shard_docs[0].get("page_range"):
+                shard_entry["page_range"] = shard_docs[0]["page_range"]
+            shard_entries.append(shard_entry)
 
         shards_manifest["chapters"][str(ch_num)] = {
             "chapter_num": ch_num,
@@ -1373,20 +1739,18 @@ def main() -> int:
             "shards": shard_entries,
         }
 
-        raw_out.write_text(
-            json.dumps(
-                {
-                    "chapter_num": ch_num,
-                    "generated_at": now_iso(),
-                    "assets_mode": args.assets_mode,
-                    "total_pages": ch_total_pages,
-                    "candidate_visual_pages": sorted(set(cand_visual_pages)),
-                    "files": raw_docs,
-                },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-            encoding="utf-8",
+        atomic_write_json(
+            raw_out,
+            {
+                "chapter_num": ch_num,
+                "generated_at": now_iso(),
+                "assets_mode": args.assets_mode,
+                "total_pages": ch_total_pages,
+                "candidate_visual_pages": sorted(set(cand_visual_pages)),
+                "files": raw_docs,
+            },
+            indent=None,
+            separators=(",", ":"),
         )
 
         manifest["chapters"][str(ch_num)] = {
@@ -1402,6 +1766,7 @@ def main() -> int:
         }
         state.setdefault("prep", {}).setdefault("chapters", {})[str(ch_num)] = {
             "assets_mode": args.assets_mode,
+            "fingerprint": ch_fingerprint,
             "total_pages": ch_total_pages,
             "shards": len(shard_entries),
             "curated_figures": len(ch_curated_rel),
@@ -1423,14 +1788,12 @@ def main() -> int:
     shards_manifest["shard_max_pages"] = args.shard_max_pages
     shards_manifest["review_grid"] = args.review_grid
     shards_manifest["review_format"] = args.review_format
-    shards_manifest_path.write_text(
-        json.dumps(shards_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    atomic_write_json(shards_manifest_path, shards_manifest, indent=2)
 
     manifest["generated_at"] = now_iso()
     manifest["assets_mode"] = args.assets_mode
     manifest["shards_manifest"] = _rel_to_workspace(shards_manifest_path, workspace)
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(manifest_path, manifest, indent=2)
     state.setdefault("prep", {})["shards_manifest"] = _rel_to_workspace(shards_manifest_path, workspace)
     save_build_state(meta_dir, state)
     print(f"[OK] 资源清单已更新: {manifest_path}")

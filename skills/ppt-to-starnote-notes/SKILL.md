@@ -59,7 +59,7 @@ python "<SKILL_DIR>/scripts/prep_slides.py" --workspace . [--chapters 1-4] [--as
 - **单分片且 ≤ 30 页**：可由主会话直接内联写 `.tmp/notes_build/chapters/<shard_id>.json`。
 - **≥ 2 分片或 > 40 页（强制隔离）**：
   - **主会话禁令**：**严禁**读取 `raw_slides/*.json`、全量 `shards/*.txt` 或批量查看 `review_sheets/*`；主会话**只读** `.tmp/notes_build/shards/manifest.json`。
-  - **派发 Worker**：并发 **≤ 2** 调 `invoke_subagent`（1 分片 1 Worker），**必须**传 `TypeName="self"`（1× 原价，严禁 `define_subagent` 与 `Model="pro"`）。**模型选择（用户显式指定策略）**：所有分片统一调用**当前主模型同家族的低思考档**（不再升级/沿用 `Model="inherit"`）——从 `invoke_subagent` 的 `Model` 枚举中显式传对应 `(Low)`（如 `Gemini Neon (Low)`、`Gemini Carbon (Low)`、`Gemini Helium (Low)`、`Gemini Hydrogen (Low)`）；仅当当前宿主枚举不含对应 `(Low)` 项、主模型无独立低思考档或为 `Orchestrator` 时，回退 `Model="flash"`。要求 Worker 仅读 `<SKILL_DIR>/references/WORKER_PROMPT_SPEC.md` + 自身 1 份 `text_file` + 自身 `review_sheets`（+ 对应大纲片段），写出 `.tmp/notes_build/chapters/<shard_id>.json`，运行 `python "<SKILL_DIR>/scripts/schema_validator.py" --workspace . --no-state "<json_path>"`，**仅返回精简回执**。
+  - **派发 Worker**：并发 **≤ 2** 调 `invoke_subagent`（1 分片 1 Worker），**必须**传 `TypeName="self"` 且 **`Model="flash"`**（1× 原价、沿用 Flash 模型，严禁 `define_subagent` 与 `Model="pro"`）。要求 Worker 仅读 `<SKILL_DIR>/references/WORKER_PROMPT_SPEC.md` + 自身 1 份 `text_file` + 自身 `review_sheets`（+ 对应大纲片段），写出 `.tmp/notes_build/chapters/<shard_id>.json`，运行 `python "<SKILL_DIR>/scripts/schema_validator.py" --workspace . --no-state "<json_path>"`，**仅返回精简回执**。
 
 ### 阶段 3：全局辅助图巡检（按需）
 若绘制了 `aux_figures`，用 `plot_style.make_check_sheet()` 生成 `.tmp/notes_build/aux_audit_01.png`（超 9 图自动分页）核查重叠与图例；有瑕疵仅用 `edit_file` 局部修正并重绘。

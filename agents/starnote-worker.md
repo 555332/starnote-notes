@@ -1,5 +1,6 @@
 ---
 name: starnote-worker
+model: flash
 description: Dedicated shard-writing worker for StarNote course study notes (v4.5 & v5.0). Produces schema-valid chapter JSON shards from slide text and review sheets.
 ---
 

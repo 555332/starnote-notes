@@ -37,7 +37,7 @@ python "<SKILL_DIR>/scripts/starnote_v5_cli.py" --help
 1. **阶段 0（扫描对齐）**：运行 `python "<SKILL_DIR>/scripts/starnote_v5_cli.py" prep --workspace . --index-only`，确认课件结构、大纲/题型需求及输出形态（PDF / `--web`）。
 2. **阶段 1（原生抽取与分片）**：运行 `python "<SKILL_DIR>/scripts/starnote_v5_cli.py" prep --workspace . [--com-fallback]`，生成 `assets/chXX/*` 与 `.tmp/notes_build/shards/manifest.json`（含 `!NOTE:` 讲师备注、`!RED:`/`!UL:`/`!BOLD:`、`!TABLE:`、`!FIG:`）。
 3. **阶段 2（分片隔离写作与校验）**：
-   - 多分片时按 `manifest.json` 派发分片 Worker（每分片仅读 `WORKER_PROMPT_SPEC.md` + 自身 `text_file`），输出 `schema_version: 5` JSON 至 `.tmp/notes_build/chapters/<shard_id>.json`。
+   - 多分片时按 `manifest.json` 并发 **≤ 2** 调 `invoke_subagent` 派发分片 Worker，**必须**传 `TypeName="self"` 且 **`Model="flash"`**（1× 原价、沿用 Flash 模型，严禁 `define_subagent` 与 `Model="pro"`；每分片仅读 `WORKER_PROMPT_SPEC.md` + 自身 `text_file` + 自身 `review_sheets`），输出 `schema_version: 5` JSON 至 `.tmp/notes_build/chapters/<shard_id>.json`。
    - 已有 v4 JSON 时可直接 `migrate` 或直接 `compile`（自动无损迁移，支持与 v4.5 同源 A/B 对比）。
    - 单分片校验：`python "<SKILL_DIR>/scripts/starnote_v5_cli.py" validate --workspace . "<json_path>"`。
 4. **阶段 3（全量校验与编译验收）**：

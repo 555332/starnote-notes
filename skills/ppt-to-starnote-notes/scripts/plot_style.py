@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Unified matplotlib plotting toolkit for ppt-to-starnote-notes (v4.5).
+Unified matplotlib plotting toolkit (legacy compatibility) for course ppt v5.
 
 Built-in safeguards:
 - Isolates MPLCONFIGDIR in a dedicated temp subdirectory before importing matplotlib.
@@ -665,7 +665,7 @@ def make_check_sheet(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Unified Matplotlib diagram toolkit & visual audit check-sheet builder for ppt-to-starnote-notes v4.5."
+        description="Legacy Matplotlib diagram toolkit & visual audit check-sheet builder for course ppt v5."
     )
     parser.add_argument("--check-sheet", nargs="+", metavar="IMG", default=[], help="Assemble listed images into a visual audit contact sheet.")
     parser.add_argument("--out", default="aux_audit.png", help="Output path for --check-sheet (default: aux_audit.png).")

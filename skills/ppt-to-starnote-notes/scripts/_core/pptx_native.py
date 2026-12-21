@@ -1,14 +1,16 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-Native .pptx ingestion via python-pptx for StarNote v5.
+Native .pptx ingestion via python-pptx for StarNote (v4.6 / course ppt v5).
 
 Extracts directly from OOXML without PDF layout heuristics:
-- Speaker notes (teacher hints, exam clues, oral answers!)
-- Exact run-level emphasis: bold, red RGB/theme color, underline, italic
-- Native PowerPoint tables (structured headers + rows)
+- Speaker notes (teacher hints, exam clues, oral answers!) -> `!NOTE:`
+- Exact run-level emphasis: bold, red RGB color, underline
+- Native PowerPoint tables (structured headers + rows) -> `!TABLE:`
 - Lossless embedded media images (ppt/media/*) with SHA-256 deduplication
 - Slide titles and reading-order paragraphs
 - Complex slide detection (SmartArt, charts, OMML math equations, grouped vector diagrams)
-  that flag `needs_visual_fallback = True` for optional PDF visual render fallback.
+  flagging `needs_visual_fallback = True` for optional PDF visual render fallback.
 """
 
 from __future__ import annotations
@@ -20,9 +22,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
-from pptx import Presentation
-from pptx.enum.dml import MSO_COLOR_TYPE
-from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+try:
+    from pptx import Presentation  # type: ignore
+    from pptx.enum.dml import MSO_COLOR_TYPE  # type: ignore
+    from pptx.enum.shapes import MSO_SHAPE_TYPE  # type: ignore
+
+    PPTX_AVAILABLE = True
+except Exception:  # pragma: no cover
+    Presentation = None  # type: ignore
+    MSO_COLOR_TYPE = None  # type: ignore
+    MSO_SHAPE_TYPE = None  # type: ignore
+    PPTX_AVAILABLE = False
 
 _EXT_MAP = {
     "jpeg": "jpg",
@@ -47,6 +58,8 @@ def _is_red_rgb(rgb: Any) -> bool:
 
 
 def _run_is_red(run: Any) -> bool:
+    if MSO_COLOR_TYPE is None:
+        return False
     try:
         color = run.font.color
         if color is None or color.type is None:
@@ -77,6 +90,8 @@ def _shape_is_smartart(shape: Any) -> bool:
 def _iter_shapes_recursive(shapes: Any) -> List[Tuple[Any, int]]:
     """Flatten shapes (including nested group shapes) along with group depth."""
     out: List[Tuple[Any, int]] = []
+    if MSO_SHAPE_TYPE is None:
+        return out
     for sh in shapes:
         out.append((sh, 0))
         if sh.shape_type == MSO_SHAPE_TYPE.GROUP:
@@ -112,7 +127,6 @@ def _save_picture_shape(
     try:
         with Image.open(io.BytesIO(blob)) as im:
             width_px, height_px = im.size
-            # Convert exotic formats like TIFF/WMF/BMP to PNG if saving
             if raw_ext in ("tif", "tiff", "bmp") and assets_dir is not None:
                 buf = io.BytesIO()
                 im.convert("RGB").save(buf, format="PNG")
@@ -121,7 +135,6 @@ def _save_picture_shape(
     except Exception:
         pass
 
-    # Skip tiny decorative icons/bullets (< 40x40 px)
     if width_px and height_px and (width_px < 40 and height_px < 40):
         return None
 
@@ -153,11 +166,13 @@ def extract_pptx(
     chapter_slug: str = "",
 ) -> Dict[str, Any]:
     """Extract structured slides, speaker notes, run styles, tables & media from a .pptx file."""
+    if not PPTX_AVAILABLE or Presentation is None or MSO_SHAPE_TYPE is None:
+        raise RuntimeError("当前 Python 环境缺少 python-pptx，无法原生解析 .pptx。")
     pptx_path = Path(pptx_path).resolve()
     if not pptx_path.exists():
         raise FileNotFoundError(f"PPTX 文件不存在: {pptx_path}")
 
-    slug = chapter_slug or re.sub(r"[^0-9A-Za-z_]+", "_", pptx_path.stem).strip("_") or "deck"
+    slug = chapter_slug or re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", pptx_path.stem).strip("_")[:60] or "deck"
     prs = Presentation(str(pptx_path))
     slide_w = int(prs.slide_width) if prs.slide_width else 0
     slide_h = int(prs.slide_height) if prs.slide_height else 0
@@ -168,9 +183,12 @@ def extract_pptx(
 
     for s_idx, slide in enumerate(prs.slides, 1):
         title_text = ""
+        title_el = None
         try:
-            if slide.shapes.title and slide.shapes.title.has_text_frame:
-                title_text = slide.shapes.title.text_frame.text.strip()
+            if slide.shapes.title is not None:
+                title_el = slide.shapes.title._element
+                if slide.shapes.title.has_text_frame:
+                    title_text = slide.shapes.title.text_frame.text.strip()
         except Exception:
             pass
 
@@ -193,8 +211,7 @@ def extract_pptx(
         fig_seq = 0
 
         flat_shapes = _iter_shapes_recursive(slide.shapes)
-        # Sort top-level reading order roughly by (top, left)
-        for sh, depth in flat_shapes:
+        for sh, _depth in flat_shapes:
             stype = sh.shape_type
 
             if stype == MSO_SHAPE_TYPE.GROUP:
@@ -210,7 +227,6 @@ def extract_pptx(
             if stype in (MSO_SHAPE_TYPE.AUTO_SHAPE, MSO_SHAPE_TYPE.FREEFORM, MSO_SHAPE_TYPE.LINE):
                 vector_shape_count += 1
 
-            # Embedded picture
             if stype == MSO_SHAPE_TYPE.PICTURE:
                 fig_seq += 1
                 info = _save_picture_shape(sh, assets_dir, slug, s_idx, fig_seq, seen_hashes)
@@ -218,7 +234,6 @@ def extract_pptx(
                     images.append(info)
                 continue
 
-            # Native table
             if getattr(sh, "has_table", False):
                 tbl = sh.table
                 rows_txt: List[List[str]] = []
@@ -232,9 +247,8 @@ def extract_pptx(
                     })
                 continue
 
-            # Text frame with exact run-level emphasis
             if getattr(sh, "has_text_frame", False):
-                is_title_shape = (slide.shapes.title is not None and sh == slide.shapes.title)
+                is_title_shape = title_el is not None and getattr(sh, "_element", None) is title_el
                 for p in sh.text_frame.paragraphs:
                     full_txt = p.text.strip()
                     if not full_txt:
@@ -277,7 +291,6 @@ def extract_pptx(
         elif vector_shape_count >= 6:
             fallback_reasons.append(f"dense_vectors({vector_shape_count})")
 
-        # Deduplicate reasons preserving order
         seen_r: Set[str] = set()
         uniq_reasons = []
         for r in fallback_reasons:

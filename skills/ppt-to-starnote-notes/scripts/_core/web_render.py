@@ -34,6 +34,7 @@ from .rich_text import (
 )
 from .schema_spec import compact_orig_caption, is_dir_or_cover_slide
 from .state_io import safe_workspace_relpath
+from .svg_diagrams import render_svg_diagram
 from .web_template import STATIC_TEMPLATE_IDS, TEMPLATE_HTML, substitute_template
 
 
@@ -121,6 +122,8 @@ def _collect_needed_images(chapters: Sequence[Dict[str, Any]]) -> Dict[str, bool
             for fig in ex.get("figures", []) or []:
                 if not isinstance(fig, dict):
                     continue
+                if isinstance(fig.get("svg_spec"), dict) and not str(fig.get("file", "") or "").strip():
+                    continue
                 rel = str(fig.get("file", "") or "").replace("\\", "/").strip()
                 if rel:
                     is_aux = bool(fig.get("is_aux")) or "非原图" in str(fig.get("caption", ""))
@@ -137,6 +140,8 @@ def _collect_needed_images(chapters: Sequence[Dict[str, Any]]) -> Dict[str, bool
                         needed[rel] = needed.get(rel, False)
                 for aimg in kp.get("aux_figures", []) or []:
                     if not isinstance(aimg, dict):
+                        continue
+                    if isinstance(aimg.get("svg_spec"), dict) and not str(aimg.get("file", "") or "").strip():
                         continue
                     rel = str(aimg.get("file", "") or "").replace("\\", "/").strip()
                     if rel:
@@ -330,10 +335,28 @@ def render_figure_card(
     )
 
 
+def render_svg_figure_card(
+    svg_spec: Dict[str, Any],
+    caption: str,
+    uid_salt: str = "",
+) -> str:
+    """Render a declarative inline SVG auxiliary figure card (zero raster loss, unique marker IDs)."""
+    svg_html = render_svg_diagram(svg_spec, uid_salt=uid_salt)
+    cap_plain = strip_rich_markup(caption or "非原图｜结构辅助图")
+    cap_e = esc(cap_plain)
+    return (
+        '<figure class="fig-card fig-full is-aux svg-fig-card">'
+        f"{svg_html}"
+        f'<figcaption class="fig-cap"><span class="aux-tag">辅助理解图</span>{cap_e}</figcaption>'
+        "</figure>"
+    )
+
+
 def render_image_list_html(
     orig_imgs: Sequence[Dict[str, Any]],
     aux_imgs: Sequence[Dict[str, Any]],
     img_meta: Dict[str, Dict[str, Any]],
+    svg_salt_seq: Optional[List[int]] = None,
 ) -> str:
     parts: List[str] = []
     normal_buf: List[Tuple[str, str, float]] = []
@@ -388,13 +411,21 @@ def render_image_list_html(
     for aimg in aux_imgs or []:
         if not isinstance(aimg, dict):
             continue
+        cap = strip_rich_markup(aimg.get("caption", "非原图｜辅助理解图") or "")
+        if aimg.get("legend") and len(str(aimg["legend"])) <= 60:
+            cap = f"{cap}（{strip_rich_markup(aimg['legend'])}）"
+        if isinstance(aimg.get("svg_spec"), dict):
+            if svg_salt_seq is not None:
+                svg_salt_seq[0] += 1
+                salt = f"s{svg_salt_seq[0]}"
+            else:
+                salt = ""
+            parts.append('<div class="fig-row">' + render_svg_figure_card(aimg["svg_spec"], cap, uid_salt=salt) + "</div>")
+            continue
         rel = str(aimg.get("file", "") or "").replace("\\", "/").strip()
         meta = img_meta.get(rel)
         if not meta:
             continue
-        cap = strip_rich_markup(aimg.get("caption", "非原图｜辅助理解图") or "")
-        if aimg.get("legend") and len(str(aimg["legend"])) <= 60:
-            cap = f"{cap}（{strip_rich_markup(aimg['legend'])}）"
         parts.append(
             '<div class="fig-row">'
             + render_figure_card(meta["src"], cap, is_aux=True, cls_extra="fig-full is-aux")
@@ -485,6 +516,22 @@ def render_exercise_refs_html(
     )
 
 
+def _infer_origin_bucket(ex: Dict[str, Any], is_inline: bool = False) -> str:
+    explicit = str(ex.get("origin") or "").strip().lower()
+    if explicit in ("ppt_original", "bank_original", "teacher_qa"):
+        return "original"
+    if explicit in ("mock_inline", "mock_chapter", "mock_exam"):
+        return "mock"
+    if explicit == "textbook_ref" or ex.get("ref_only"):
+        return "ref"
+    lbl = f"{ex.get('type') or ''} {ex.get('number') or ''}"
+    if "【原题" in lbl or "原题" in str(ex.get("type") or ""):
+        return "original"
+    if "【模拟题" in lbl or "模拟" in str(ex.get("type") or ""):
+        return "mock"
+    return "original" if is_inline else "mock"
+
+
 def render_exercise_card_html(
     ex: Dict[str, Any],
     dom_id: str,
@@ -493,6 +540,9 @@ def render_exercise_card_html(
     kp_link_badges: str = "",
     is_inline: bool = False,
     crumb: str = "",
+    for_pdf: bool = False,
+    chapter_num: Any = "",
+    svg_salt_seq: Optional[List[int]] = None,
 ) -> str:
     if ex.get("ref_only"):
         return render_exercise_refs_html(
@@ -507,6 +557,8 @@ def render_exercise_card_html(
     q_type = str(ex.get("type") or ("随堂练习" if is_inline else "模拟练习")).strip()
     syl_badge = '<span class="badge badge-core">★ 大纲点名</span>' if ex.get("syllabus_named") else ""
     slides_pill = format_source_pill(ex.get("ppt_source"), ex.get("source_slides"))
+    origin_bucket = _infer_origin_bucket(ex, is_inline=is_inline)
+    ch_attr = f' data-ch="{esc(chapter_num)}"' if str(chapter_num) != "" else ""
 
     stem_txt = ex.get("stem") or ex.get("question") or ""
     stem_html = render_rich_inline(stem_txt)
@@ -523,19 +575,20 @@ def render_exercise_card_html(
     for fig in ex.get("figures", []) or []:
         if not isinstance(fig, dict):
             continue
-        if bool(fig.get("is_aux")) or "非原图" in str(fig.get("caption", "")):
+        if isinstance(fig.get("svg_spec"), dict) or bool(fig.get("is_aux")) or "非原图" in str(fig.get("caption", "")):
             aux_figs.append(fig)
         else:
             orig_figs.append(fig)
 
     side_fig_html = ""
     below_figs_html = ""
+    has_svg_fig = any(isinstance(f.get("svg_spec"), dict) for f in aux_figs)
     all_valid_figs = [
         (f, False) for f in orig_figs if str(f.get("file", "") or "").replace("\\", "/").strip() in img_meta
     ] + [
-        (f, True) for f in aux_figs if str(f.get("file", "") or "").replace("\\", "/").strip() in img_meta
+        (f, True) for f in aux_figs if not isinstance(f.get("svg_spec"), dict) and str(f.get("file", "") or "").replace("\\", "/").strip() in img_meta
     ]
-    if opts and len(all_valid_figs) == 1:
+    if opts and len(all_valid_figs) == 1 and not has_svg_fig:
         f_obj, f_is_aux = all_valid_figs[0]
         f_rel = str(f_obj.get("file", "") or "").replace("\\", "/").strip()
         f_meta = img_meta[f_rel]
@@ -544,14 +597,15 @@ def render_exercise_card_html(
             f_cap = strip_rich_markup(f_obj.get("caption", "") or "题干配图")
             side_fig_html = '<div class="q-side-fig">' + render_figure_card(f_meta["src"], f_cap, is_aux=f_is_aux, cls_extra="q-fig-card") + "</div>"
         else:
-            below_figs_html = render_image_list_html(orig_figs, aux_figs, img_meta)
-    elif all_valid_figs:
-        below_figs_html = render_image_list_html(orig_figs, aux_figs, img_meta)
+            below_figs_html = render_image_list_html(orig_figs, aux_figs, img_meta, svg_salt_seq=svg_salt_seq)
+    elif all_valid_figs or has_svg_fig:
+        below_figs_html = render_image_list_html(orig_figs, aux_figs, img_meta, svg_salt_seq=svg_salt_seq)
 
     ans_html = render_rich_inline(ex.get("answer", ""))
     ppt_expl = str(ex.get("ppt_explanation", "") or "").strip()
     base_expl = str(ex.get("explanation", "") or "").strip()
     supp_expl = str(ex.get("supplement_explanation", "") or "").strip()
+    hint_txt = str(ex.get("teacher_hint", "") or "").strip()
     is_ai = bool(ex.get("ai_supplemented"))
 
     expl_rows: List[str] = []
@@ -575,6 +629,10 @@ def render_exercise_card_html(
     elif supp_expl:
         badge = '<span class="ai-badge">【AI补充解析】</span>' if is_ai else '<span class="sup-badge">【补充解析】</span>'
         expl_rows.append(f'<div class="ans-row">{badge}{render_rich_inline(supp_expl)}</div>')
+    if hint_txt:
+        expl_rows.append(
+            f'<div class="ans-row ex-teacher-hint"><span class="teacher-badge">【讲师提示】</span>{render_rich_inline(hint_txt)}</div>'
+        )
 
     inline_cls = " q-inline" if is_inline else ""
     title_plain = f"{num_lbl} {strip_rich_markup(stem_txt)[:36]}"
@@ -583,8 +641,20 @@ def render_exercise_card_html(
         q_body_html = f'<div class="q-body-split"><div class="q-body-main">{q_body_inner}</div>{side_fig_html}</div>'
     else:
         q_body_html = f"{q_body_inner}{below_figs_html}"
+    ctrl_html = (
+        '<button type="button" class="toggle-answer-btn no-print">查看参考答案与解析</button>'
+        if for_pdf
+        else (
+            '<div class="q-ctrl-group no-print">'
+            f'<button type="button" class="btn-grade btn-grade-ok" data-grade-ex="{esc(dom_id)}" data-state="mastered">✓ 会了</button>'
+            f'<button type="button" class="btn-grade btn-grade-wrong" data-grade-ex="{esc(dom_id)}" data-state="wrong">✗ 标错题</button>'
+            '<button type="button" class="toggle-answer-btn">查看参考答案与解析</button>'
+            "</div>"
+        )
+    )
     return (
-        f'<div class="question-card{inline_cls} search-unit" id="{esc(dom_id)}" '
+        f'<div class="question-card{inline_cls} search-unit nav-unit" id="{esc(dom_id)}" '
+        f'data-ex-id="{esc(dom_id)}" data-origin="{esc(origin_bucket)}"{ch_attr} tabindex="-1" '
         f'data-title="{esc(title_plain)}" data-crumb="{esc(crumb)}">'
         f'<div class="question-head">'
         f'<div class="q-badges">'
@@ -592,7 +662,7 @@ def render_exercise_card_html(
         f'<span class="q-type">{esc(q_type)}</span>'
         f"{syl_badge}{slides_pill}{kp_link_badges}"
         f"</div>"
-        f'<button type="button" class="toggle-answer-btn no-print">查看参考答案与解析</button>'
+        f"{ctrl_html}"
         f"</div>"
         f"{q_body_html}"
         f'<div class="answer-panel">'
@@ -933,7 +1003,10 @@ def build_html_document(
         sum(
             1
             for aimg in (kp.get("aux_figures", []) or [])
-            if isinstance(aimg, dict) and str(aimg.get("file", "")).replace("\\", "/").strip() in img_meta
+            if isinstance(aimg, dict) and (
+                isinstance(aimg.get("svg_spec"), dict)
+                or str(aimg.get("file", "")).replace("\\", "/").strip() in img_meta
+            )
         )
         for ch in chapters
         for sec in (ch.get("sections", []) or [])
@@ -1014,11 +1087,14 @@ def build_html_document(
     # 2. Chapters
     has_any_core = False
     inline_ex_seq = 0
+    svg_salt_seq = [0]
+    chapter_filter_opts = ['<option value="all">全部章节</option>']
 
     for ch_idx, ch in enumerate(chapters):
         cnum = ch["chapter_num"]
         cid = ch_dom_ids[ch_idx]
         ch_title = format_chapter_heading(cnum, ch["chapter_title"])
+        chapter_filter_opts.append(f'<option value="{esc(cnum)}">{esc(ch_title)}</option>')
         outline_spec.append({"level": 1, "title": ch_title, "token": cid, "match": ch_title})
         ch_toc: Dict[str, Any] = {"id": cid, "title": ch_title, "core": False, "children": []}
 
@@ -1036,7 +1112,7 @@ def build_html_document(
 
         first_cls = " is-first-block" if (ch_idx == 0 and not include_cover) else ""
         ch_html: List[str] = [
-            f'<section id="{esc(cid)}" class="chapter-block{first_cls}" data-toc-id="{esc(cid)}" data-has-ex="{"1" if ch_has_ex else "0"}">',
+            f'<section id="{esc(cid)}" class="chapter-block{first_cls}" data-toc-id="{esc(cid)}" data-ch="{esc(cnum)}" data-has-ex="{"1" if ch_has_ex else "0"}">',
             anchor_div(cid),
             f'<h1 class="ch-title">{esc(ch_title)}</h1>',
         ]
@@ -1163,7 +1239,7 @@ def build_html_document(
                     o_list, a_list = _pop_imgs(anchor_key)
                     kp_body.append(block_html)
                     if o_list or a_list:
-                        imgs_html = render_image_list_html(o_list, a_list, img_meta)
+                        imgs_html = render_image_list_html(o_list, a_list, img_meta, svg_salt_seq=svg_salt_seq)
                         if imgs_html:
                             kp_body.append(imgs_html)
 
@@ -1189,7 +1265,7 @@ def build_html_document(
                                 continue
                             _emit_with_anchor(f'<div class="kp-block-body">{m_html}</div>', f"mechanism:{m_idx}")
                         o_m, a_m = _pop_imgs("mechanism")
-                        m_tail_imgs = render_image_list_html(o_m, a_m, img_meta)
+                        m_tail_imgs = render_image_list_html(o_m, a_m, img_meta, svg_salt_seq=svg_salt_seq)
                         if m_tail_imgs:
                             kp_body.append(m_tail_imgs)
                 else:
@@ -1221,7 +1297,7 @@ def build_html_document(
                     _emit_with_anchor(steps_block, "steps")
 
                 def_o, def_a = _pop_imgs("_default")
-                def_imgs_html = render_image_list_html(def_o, def_a, img_meta)
+                def_imgs_html = render_image_list_html(def_o, def_a, img_meta, svg_salt_seq=svg_salt_seq)
                 if def_imgs_html:
                     kp_body.append(def_imgs_html)
 
@@ -1275,7 +1351,7 @@ def build_html_document(
                         _emit_with_anchor("".join(t_parts), f"tables:{t_idx}")
                 if tbl_list:
                     t_o, t_a = _pop_imgs("tables")
-                    t_imgs = render_image_list_html(t_o, t_a, img_meta)
+                    t_imgs = render_image_list_html(t_o, t_a, img_meta, svg_salt_seq=svg_salt_seq)
                     if t_imgs:
                         kp_body.append(t_imgs)
 
@@ -1291,7 +1367,7 @@ def build_html_document(
                     )
                 if ex_list_valid:
                     ex_o, ex_a = _pop_imgs("examples")
-                    ex_imgs = render_image_list_html(ex_o, ex_a, img_meta)
+                    ex_imgs = render_image_list_html(ex_o, ex_a, img_meta, svg_salt_seq=svg_salt_seq)
                     if ex_imgs:
                         kp_body.append(ex_imgs)
 
@@ -1302,7 +1378,7 @@ def build_html_document(
                         rem_o_all.extend(bo)
                         rem_a_all.extend(ba)
                     img_buckets.clear()
-                    rem_all_html = render_image_list_html(rem_o_all, rem_a_all, img_meta)
+                    rem_all_html = render_image_list_html(rem_o_all, rem_a_all, img_meta, svg_salt_seq=svg_salt_seq)
                     if rem_all_html:
                         kp_body.append(rem_all_html)
 
@@ -1329,6 +1405,18 @@ def build_html_document(
                         f'<div class="kp-block-body">{co_body}</div></div>'
                     )
 
+                tnotes_raw = kp.get("teacher_notes")
+                if tnotes_raw:
+                    tnotes_list = [tnotes_raw] if isinstance(tnotes_raw, str) else list(tnotes_raw)
+                    tnotes_clean = [str(x).strip() for x in tnotes_list if str(x or "").strip()]
+                    if tnotes_clean:
+                        t_body = render_rich_block(tnotes_clean)
+                        kp_body.append(
+                            '<div class="callout-box callout-teacher">'
+                            '<div class="callout-head">🎙 讲师备注与课堂提示</div>'
+                            f'<div class="kp-block-body">{t_body}</div></div>'
+                        )
+
                 kp_exs = kp.get("exercises") or []
                 kp_refs = kp.get("exercise_refs") or []
                 kp_has_ex = bool(kp_exs or kp_refs)
@@ -1348,6 +1436,9 @@ def build_html_document(
                                 img_meta=img_meta,
                                 is_inline=True,
                                 crumb=f"{ch_title} / {kp_title_base}",
+                                for_pdf=for_pdf,
+                                chapter_num=cnum,
+                                svg_salt_seq=svg_salt_seq,
                             )
                         )
                     kp_refs_html = (
@@ -1380,14 +1471,24 @@ def build_html_document(
                         f'<div class="rel-ex-bar"><span class="rel-ex-lbl">📎 对应模拟练习：</span>{links_html}</div>'
                     )
 
-                w_cls = "kp-wrap search-unit"
+                kp_mastery_ui = (
+                    ""
+                    if for_pdf
+                    else (
+                        '<span class="kp-mastery-bar no-print">'
+                        f'<button type="button" class="btn-kp-state" data-kp-mastery="{esc(kid)}">○ 标记掌握</button>'
+                        "</span>"
+                    )
+                )
+                w_cls = "kp-wrap search-unit nav-unit"
                 sec_units_html.append(
                     f'<div class="{w_cls}" id="{esc(kid)}" data-toc-id="{esc(kid)}" '
+                    f'data-kp-id="{esc(kid)}" data-exam-level="{esc(k_lvl)}" data-ch="{esc(cnum)}" tabindex="-1" '
                     f'data-core="{"1" if is_kp_highlight else "0"}" '
                     f'data-has-ex="{"1" if kp_has_ex else "0"}" '
                     f'data-title="{esc(kp_title_base)}" data-crumb="{esc(ch_title + " / " + sec_title_full)}">'
                     + (anchor_div(kid) if (emit_l3 or for_pdf) else "")
-                    + f'<h3 class="kp-title"><span>{esc(kp_title_base)}</span>{k_badges}</h3>'
+                    + f'<h3 class="kp-title"><span>{esc(kp_title_base)}</span>{k_badges}{kp_mastery_ui}</h3>'
                     + "\n".join(kp_body)
                     + "</div>"
                 )
@@ -1415,6 +1516,9 @@ def build_html_document(
                             img_meta=img_meta,
                             is_inline=True,
                             crumb=f"{ch_title} / {sec_title_full}",
+                            for_pdf=for_pdf,
+                            chapter_num=cnum,
+                            svg_salt_seq=svg_salt_seq,
                         )
                     )
                 sec_refs_html = (
@@ -1493,6 +1597,9 @@ def build_html_document(
                         kp_link_badges="".join(kp_links),
                         is_inline=False,
                         crumb=f"{ch_title} / 模拟练习",
+                        for_pdf=for_pdf,
+                        chapter_num=cnum,
+                        svg_salt_seq=svg_salt_seq,
                     )
                 )
 
@@ -1656,6 +1763,7 @@ def build_html_document(
     if total_exercises > 0 or has_any_ex_refs:
         quiz_btns_html += '<button class="btn" id="quizOnlyBtn" type="button" title="仅显示全书随堂与模拟练习题">📝 只看习题</button>'
     if total_exercises > 0:
+        quiz_btns_html += '<button class="btn" id="blindQuizBtn" type="button" title="盲刷自测模式：默认隐藏答案直到手动点击或按 Space">🎯 盲刷</button>'
         quiz_btns_html += '<button class="btn" id="toggleAllAnsBtn" type="button" title="一键展开或隐藏全部参考答案">展开答案</button>'
     body_cls = ' class="pdf-export"' if for_pdf else ""
 
@@ -1666,6 +1774,7 @@ def build_html_document(
             "<!--__PAGE_TITLE__-->": esc(out_prefix if for_pdf else f"{out_prefix}（网页版）"),
             "<!--__BRAND_TEXT__-->": esc(course_name),
             "<!--__QUIZ_BTNS__-->": quiz_btns_html,
+            "<!--__CHAPTER_OPTS__-->": "".join(chapter_filter_opts),
             "<!--__CORE_BANNER_TEXT__-->": esc(core_banner_msg),
             "<!--__TOC_NAV__-->": "\n".join(nav_parts),
             "<!--__MAIN_CONTENT__-->": "\n".join(main_parts),
@@ -1759,6 +1868,10 @@ def verify_web_output(html_path: Path) -> List[str]:
 
     if "<script>" not in content or "</script>" not in content:
         errs.append(f"{html_path.name}: 缺少内嵌交互脚本 <script>")
+
+    ext_cdn = re.findall(r'<(?:script|link)\b[^>]+(?:src|href)=["\'](https?://[^"\']+)["\']', content, re.IGNORECASE)
+    if ext_cdn:
+        errs.append(f"{html_path.name}: 检测到外部 CDN 引用（违反 100% 离线要求）-> {ext_cdn[:5]}")
 
     dom_ids = re.findall(r'(?<![\w-])id="([^"]+)"', content)
     dup_ids = sorted({i for i in dom_ids if dom_ids.count(i) > 1})

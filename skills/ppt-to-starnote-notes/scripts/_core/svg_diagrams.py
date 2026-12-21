@@ -1,17 +1,18 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-Declarative HTML/SVG Auxiliary Diagram Engine for StarNote v5.
+Declarative Inline SVG Auxiliary Diagram Engine for StarNote (v4.6 / course ppt v5).
 
-Replaces pixel-guessed Matplotlib cards with crisp, infinite-zoom inline SVG
-featuring East-Asian-Width CJK text wrapping (mathematically zero text overflow),
-StarNote forest-green academic palette, and unique per-diagram marker IDs so
-multiple embedded SVGs never collide in DOM IDs.
+Replaces pixel-guessed Matplotlib text cards with crisp, infinite-zoom inline <svg>
+featuring East-Asian-Width CJK text wrapping (zero overflow), forest-green academic
+palette, unique per-diagram marker IDs, and anti-redundancy lint checks.
 
 Supported declarative diagram types (`spec["kind"]` or `spec["type"]`):
-- `card_grid`: 2- or 3-column structured comparison/summary cards
 - `flow`: horizontal or vertical flowchart with numbered steps, arrows & edge labels
-- `compare_table`: crisp vector comparison matrix with multi-line wrapped cells
-- `architecture`: layered stack (e.g., OSI/TCP-IP, OS layers, pipeline stages)
-- `timeline`: chronological milestones / evolution timeline
+- `architecture`: layered stack (e.g. OSI/TCP-IP, C/S vs B/S, Tomcat/OS layers)
+- `timeline`: chronological milestones / lifecycle / state evolution
+- `card_grid`: 2- or 3-column structural topology cards
+- `compare_table`: vector comparison matrix (lint-warned: prefer native HTML `tables` for prose)
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
-VALID_DIAGRAM_TYPES = ("card_grid", "flow", "compare_table", "architecture", "timeline")
+VALID_DIAGRAM_TYPES = ("flow", "architecture", "timeline", "card_grid", "compare_table")
 
 FONT_STACK = "'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', sans-serif"
 
@@ -74,7 +75,6 @@ def wrap_cjk_text(text: Any, max_width_px: float, font_size: float) -> List[str]
         for ch in para:
             cw = _char_visual_width(ch) * font_size
             if cur and cur_w + cw > budget:
-                # Avoid leaving a single dangling space at line break
                 out_lines.append(cur.rstrip())
                 cur = "" if ch.isspace() else ch
                 cur_w = 0.0 if ch.isspace() else cw
@@ -119,38 +119,97 @@ def _get_kind(spec: Dict[str, Any]) -> str:
 
 
 def validate_diagram_spec(spec: Any) -> List[str]:
-    """Return list of validation errors for a declarative SVG diagram spec."""
-    errs: List[str] = []
+    """Return list of structural validation errors for a declarative SVG diagram spec."""
     if not isinstance(spec, dict):
-        return ["diagram spec 必须为 dict"]
+        return ["svg_spec 必须为 dict"]
     kind = _get_kind(spec)
     if kind not in VALID_DIAGRAM_TYPES:
-        errs.append(f"diagram kind 必须为 {VALID_DIAGRAM_TYPES} 之一，当前: {kind!r}")
-        return errs
+        return [f"svg_spec.kind 必须为 {VALID_DIAGRAM_TYPES} 之一，当前: {kind!r}"]
+    errs: List[str] = []
     if kind == "card_grid":
         cards = spec.get("cards")
         if not isinstance(cards, list) or not cards:
-            errs.append("card_grid 缺少非空列表 'cards'")
+            errs.append("svg_spec(card_grid) 缺少非空列表 'cards'")
     elif kind == "flow":
         nodes = spec.get("nodes") or spec.get("steps")
         if not isinstance(nodes, list) or not nodes:
-            errs.append("flow 缺少非空列表 'nodes' 或 'steps'")
+            errs.append("svg_spec(flow) 缺少非空列表 'nodes' 或 'steps'")
     elif kind == "compare_table":
         headers = spec.get("headers")
         rows = spec.get("rows")
         if not isinstance(headers, list) or not headers:
-            errs.append("compare_table 缺少非空列表 'headers'")
+            errs.append("svg_spec(compare_table) 缺少非空列表 'headers'")
         if not isinstance(rows, list) or not rows:
-            errs.append("compare_table 缺少非空列表 'rows'")
+            errs.append("svg_spec(compare_table) 缺少非空列表 'rows'")
     elif kind == "architecture":
         layers = spec.get("layers")
         if not isinstance(layers, list) or not layers:
-            errs.append("architecture 缺少非空列表 'layers'")
+            errs.append("svg_spec(architecture) 缺少非空列表 'layers'")
     elif kind == "timeline":
         events = spec.get("events") or spec.get("milestones")
         if not isinstance(events, list) or not events:
-            errs.append("timeline 缺少非空列表 'events'")
+            errs.append("svg_spec(timeline) 缺少非空列表 'events'")
     return errs
+
+
+def lint_diagram_spec(spec: Any) -> List[str]:
+    """
+    Anti-Redundancy Diagram Guardrail:
+    Warn when an auxiliary SVG diagram tries to restate prose paragraphs or comparison
+    tables instead of depicting structure, flow, or causal logic with short node labels.
+    """
+    if not isinstance(spec, dict):
+        return []
+    warns: List[str] = []
+    kind = _get_kind(spec)
+    total_chars = 0
+    if kind == "compare_table":
+        warns.append(
+            "svg_spec 使用了 compare_table：文字/优缺点对比请直接用正文原生 `tables`，"
+            "仅在表达空间拓扑/时序流向/分层架构时才画辅助图（优先 flow/architecture/timeline）"
+        )
+    elif kind == "card_grid":
+        cards = spec.get("cards") or []
+        if len(cards) > 4:
+            warns.append(f"svg_spec(card_grid) 卡片过多（{len(cards)} 张 > 4），疑似大段复述正文，建议精简或改用 tables")
+        for idx, c in enumerate(cards):
+            if isinstance(c, dict):
+                title = str(c.get("title") or "").strip()
+                desc = str(c.get("desc") or c.get("body") or "").strip()
+                items = c.get("items") or c.get("points") or []
+                total_chars += len(title) + len(desc)
+                if len(title) > 26:
+                    warns.append(f"svg_spec.cards[{idx}].title 过长（{len(title)}字 > 26），节点标题请保持简短")
+                if len(desc) > 55:
+                    warns.append(f"svg_spec.cards[{idx}].desc 过长（{len(desc)}字），节点只放简短角色/动作标签，禁塞正文段落")
+                if isinstance(items, list):
+                    total_chars += sum(len(str(x)) for x in items)
+                    if len(items) > 4 or any(len(str(x)) > 45 for x in items):
+                        warns.append(f"svg_spec.cards[{idx}].items 过长/过多，疑似复述正文要点，建议瘦身为短标签")
+    elif kind in ("flow", "timeline"):
+        seq = spec.get("nodes") or spec.get("steps") or spec.get("events") or spec.get("milestones") or []
+        for idx, nd in enumerate(seq):
+            if isinstance(nd, dict):
+                lbl = str(nd.get("label") or nd.get("title") or "").strip()
+                desc = str(nd.get("desc") or nd.get("detail") or "").strip()
+                total_chars += len(lbl) + len(desc)
+                if len(lbl) > 26:
+                    warns.append(f"svg_spec.{kind}[{idx}].label 过长（{len(lbl)}字 > 26），请瘦身为短角色/步骤名")
+                if len(desc) > 55:
+                    warns.append(f"svg_spec.{kind}[{idx}].desc 过长（{len(desc)}字），节点只放简短动作/协议标签")
+    elif kind == "architecture":
+        layers = spec.get("layers") or []
+        for idx, ly in enumerate(layers):
+            if isinstance(ly, dict):
+                name = str(ly.get("name") or ly.get("title") or "").strip()
+                desc = str(ly.get("desc") or "").strip()
+                comps = ly.get("components") or ly.get("items") or []
+                total_chars += len(name) + len(desc) + (sum(len(str(x)) for x in comps) if isinstance(comps, list) else len(str(comps)))
+                if len(desc) > 60:
+                    warns.append(f"svg_spec.layers[{idx}].desc 过长（{len(desc)}字），建议用简短 components 标签替代段落")
+    if total_chars > 320:
+        warns.append(f"svg_spec 节点总字数偏胖（{total_chars} 字 > 320），疑似把正文塞进辅助图，请精简为短标签")
+    return warns
 
 
 def _wrap_svg(width: float, height: float, body: str, title: str = "", defs: str = "") -> str:
@@ -196,7 +255,6 @@ def _render_card_grid(spec: Dict[str, Any]) -> str:
     hdr_svg, y_cur = _render_header(str(spec.get("title", "")), str(spec.get("subtitle", "")), width, pad)
     body_parts.append(hdr_svg)
 
-    # Pre-layout cards row by row so cards in the same row share uniform height
     rows = [cards[i : i + cols] for i in range(0, len(cards), cols)]
     for r_idx, row in enumerate(rows):
         row_layouts = []
@@ -233,12 +291,10 @@ def _render_card_grid(spec: Dict[str, Any]) -> str:
 
         for c_idx, (pal, title_lines, head_h, c_badge, content_lines) in enumerate(row_layouts):
             x = pad + c_idx * (card_w + gap)
-            # Card container
             body_parts.append(
                 f'<rect x="{x:.1f}" y="{y_cur:.1f}" width="{card_w:.1f}" height="{max_h:.1f}" '
                 f'rx="8" fill="{pal["fill"]}" stroke="{pal["stroke"]}" stroke-width="1.3"/>'
             )
-            # Top header bar
             body_parts.append(
                 f'<path d="M {x:.1f} {y_cur + head_h:.1f} L {x:.1f} {y_cur + 8:.1f} '
                 f'Q {x:.1f} {y_cur:.1f} {x + 8:.1f} {y_cur:.1f} '
@@ -271,8 +327,8 @@ def _render_card_grid(spec: Dict[str, Any]) -> str:
     return _wrap_svg(width, max(120.0, height), "".join(body_parts), title=str(spec.get("title", "")))
 
 
-def _render_flow(spec: Dict[str, Any]) -> str:
-    uid = _spec_uid(spec)
+def _render_flow(spec: Dict[str, Any], uid_salt: str = "") -> str:
+    uid = _spec_uid(spec) + (f"-{uid_salt}" if uid_salt else "")
     marker_id = f"sn-arr-{uid}"
     width = float(spec.get("width", 760))
     pad = 18.0
@@ -315,7 +371,6 @@ def _render_flow(spec: Dict[str, Any]) -> str:
                 f'<rect x="{x:.1f}" y="{y_cur:.1f}" width="{box_w:.1f}" height="{max_h:.1f}" '
                 f'rx="8" fill="{pal["fill"]}" stroke="{pal["stroke"]}" stroke-width="1.5"/>'
             )
-            # Step badge circle
             body_parts.append(
                 f'<circle cx="{x + 16:.1f}" cy="{y_cur + 16:.1f}" r="10" fill="{pal["head"]}"/>'
                 f'<text x="{x + 16:.1f}" y="{y_cur + 19.8:.1f}" fill="#FFFFFF" font-size="10.5" '
@@ -341,7 +396,6 @@ def _render_flow(spec: Dict[str, Any]) -> str:
                     )
         y_cur += max_h + pad
     else:
-        # Vertical flow layout
         box_w = width - 2 * pad - 48.0
         bx = pad + 24.0
         inner_w = box_w - 54.0
@@ -392,7 +446,6 @@ def _render_compare_table(spec: Dict[str, Any]) -> str:
     rows = [[str(c) for c in r] for r in (spec.get("rows") or []) if isinstance(r, list)]
     n_cols = max(1, len(headers))
     tbl_w = width - 2 * pad
-    # Give first column slightly narrower width when >= 3 columns
     if n_cols >= 3:
         first_w = tbl_w * 0.22
         other_w = (tbl_w - first_w) / (n_cols - 1)
@@ -404,7 +457,6 @@ def _render_compare_table(spec: Dict[str, Any]) -> str:
     hdr_svg, y_cur = _render_header(str(spec.get("title", "")), str(spec.get("subtitle", "")), width, pad)
     body_parts.append(hdr_svg)
 
-    # Header row
     h_wrapped = [wrap_cjk_text(h, col_ws[i] - 16.0, 12.0) for i, h in enumerate(headers)]
     hdr_h = max(34.0, max((len(lines) for lines in h_wrapped), default=1) * 17.5 + 14.0)
     body_parts.append(
@@ -476,7 +528,6 @@ def _render_architecture(spec: Dict[str, Any]) -> str:
         right_w = stack_w - name_w - 24.0
         n_lines = wrap_cjk_text(name, name_w - 18.0, 12.5)
         if items:
-            # Render horizontal sub-chips wrapped into rows
             chip_h = 24.0
             chip_rows: List[List[Tuple[str, float]]] = [[]]
             cur_rw = 0.0
@@ -551,10 +602,7 @@ def _render_timeline(spec: Dict[str, Any]) -> str:
     card_w = width - card_x - pad
     inner_w = card_w - 24.0
 
-    y_axis_top = y_cur + 16.0
-    y_axis_bot = y_axis_top
     node_centers: List[Tuple[float, Dict[str, str]]] = []
-
     for idx, ev in enumerate(events):
         if not isinstance(ev, dict):
             ev = {"title": str(ev)}
@@ -569,18 +617,14 @@ def _render_timeline(spec: Dict[str, Any]) -> str:
         card_h = max(46.0, 14.0 + len(t_lines) * 18.0 + (len(d_lines) * 16.5 + 4.0 if d_lines else 0.0) + 10.0)
         cy = y_cur + card_h / 2.0
         node_centers.append((cy, pal))
-        y_axis_bot = cy
 
-        # Time badge on left
         tl_lines = wrap_cjk_text(time_lbl, 94.0, 11.5)
         body_parts.append(
             _svg_text_lines(tl_lines, axis_x - 16.0, cy - (len(tl_lines) - 1) * 8.0 + 4.0, 16.0, 11.5, pal["head"], "700", "end")
         )
-        # Connector tick
         body_parts.append(
             f'<line x1="{axis_x + 7:.1f}" y1="{cy:.1f}" x2="{card_x:.1f}" y2="{cy:.1f}" stroke="{pal["stroke"]}" stroke-width="1.5"/>'
         )
-        # Event card
         body_parts.append(
             f'<rect x="{card_x:.1f}" y="{y_cur:.1f}" width="{card_w:.1f}" height="{card_h:.1f}" '
             f'rx="7" fill="{pal["fill"]}" stroke="{pal["stroke"]}" stroke-width="1.2"/>'
@@ -591,7 +635,6 @@ def _render_timeline(spec: Dict[str, Any]) -> str:
             body_parts.append(_svg_text_lines(d_lines, card_x + 12.0, dy, 16.5, 11.5, "#334155", "400", "start"))
         y_cur += card_h + 12.0
 
-    # Vertical timeline spine + node circles drawn on top
     if len(node_centers) >= 2:
         body_parts.append(
             f'<line x1="{axis_x:.1f}" y1="{node_centers[0][0]:.1f}" x2="{axis_x:.1f}" y2="{node_centers[-1][0]:.1f}" '
@@ -605,16 +648,16 @@ def _render_timeline(spec: Dict[str, Any]) -> str:
     return _wrap_svg(width, y_cur + pad - 12.0, "".join(body_parts), title=str(spec.get("title", "")))
 
 
-def render_svg_diagram(spec: Dict[str, Any]) -> str:
+def render_svg_diagram(spec: Dict[str, Any], uid_salt: str = "") -> str:
     """Render a declarative diagram spec into validated, zero-overflow inline SVG."""
     errs = validate_diagram_spec(spec)
     if errs:
-        raise ValueError("Invalid diagram spec: " + "; ".join(errs))
+        raise ValueError("Invalid svg_spec: " + "; ".join(errs))
     kind = _get_kind(spec)
     if kind == "card_grid":
         svg = _render_card_grid(spec)
     elif kind == "flow":
-        svg = _render_flow(spec)
+        svg = _render_flow(spec, uid_salt=uid_salt)
     elif kind == "compare_table":
         svg = _render_compare_table(spec)
     elif kind == "architecture":
@@ -623,7 +666,6 @@ def render_svg_diagram(spec: Dict[str, Any]) -> str:
         svg = _render_timeline(spec)
     else:
         raise ValueError(f"Unsupported diagram kind: {kind!r}")
-    # Strict XML self-check
     ET.fromstring(svg.encode("utf-8"))
     return svg
 

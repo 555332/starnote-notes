@@ -47,6 +47,7 @@ from _core.imaging import (  # noqa: E402,F401
     trim_near_white,
 )
 from _core.ppt_convert import convert_ppts_to_pdf  # noqa: E402
+from _core.pptx_native import PPTX_AVAILABLE, Presentation as _PptxPresentation, extract_pptx  # noqa: E402
 from _core.state_io import (  # noqa: E402,F401
     atomic_write_json,
     load_build_state,
@@ -662,6 +663,196 @@ def looks_like_vector_diagram_page(page: Any, text_char_count: int) -> bool:
     return (diagonal_or_curve >= 12 and text_char_count < 220) or (interior_shapes >= 60 and text_char_count < 110)
 
 
+def _rects_close(a: Any, b: Any, margin: float) -> bool:
+    return not (
+        a.x1 + margin < b.x0
+        or b.x1 + margin < a.x0
+        or a.y1 + margin < b.y0
+        or b.y1 + margin < a.y0
+    )
+
+
+def _rect_area(r: Any) -> float:
+    return max(0.0, float(r.width)) * max(0.0, float(r.height))
+
+
+def _rect_overlap_ratio(a: Any, b: Any) -> float:
+    inter = a & b
+    if inter.is_empty:
+        return 0.0
+    denom = min(_rect_area(a), _rect_area(b))
+    return (_rect_area(inter) / denom) if denom > 0 else 0.0
+
+
+def _identify_prose_text_rects(page: Any) -> List[Any]:
+    """Identify body-text prose columns in visual (rotation-aware) coords to exclude from vector clusters."""
+    pw = max(1.0, float(page.rect.width))
+    prose: List[Any] = []
+    for blk in page.get_text("blocks") or []:
+        if len(blk) < 7 or blk[6] != 0:
+            continue
+        r = _display_bbox_for_page(page, (blk[0], blk[1], blk[2], blk[3])) & page.rect
+        if r.is_empty:
+            continue
+        txt = str(blk[4] or "").strip()
+        lines = [ln for ln in txt.splitlines() if ln.strip()]
+        if (len(lines) >= 3 and len(txt) >= 50) or (len(txt) >= 80 and r.width > pw * 0.42):
+            prose.append(r)
+    return prose
+
+
+def cluster_vector_diagrams(
+    page: Any,
+    merge_margin: float = 16.0,
+    min_primitives: int = 3,
+    min_width: float = 80.0,
+    min_height: float = 50.0,
+    padding: float = 8.0,
+) -> List[Any]:
+    """Cluster PyMuPDF vector drawings into tight rotation-aware diagram bboxes excluding headers & prose."""
+    if fitz is None:
+        return []
+    page_rect = page.rect
+    pw, ph = max(1.0, float(page_rect.width)), max(1.0, float(page_rect.height))
+    page_area = pw * ph
+    header_y = ph * 0.11
+    footer_y = ph * 0.92
+
+    prose_rects = _identify_prose_text_rects(page)
+    try:
+        drawings = page.get_drawings() or []
+    except Exception:
+        return []
+
+    cand_items: List[Tuple[Any, int]] = []
+    for d in drawings:
+        raw_r = d.get("rect")
+        if raw_r is None:
+            continue
+        r = _display_bbox_for_page(page, raw_r) & page_rect
+        if r.is_empty:
+            continue
+        area = _rect_area(r)
+        if area > page_area * 0.80 or (r.width > pw * 0.92 and r.height > ph * 0.85):
+            continue
+        if r.y1 <= header_y and r.height < 14.0:
+            continue
+        if r.y0 >= footer_y and r.height < 18.0:
+            continue
+        if r.height < 4.0 and r.width < pw * 0.65:
+            if any(_rects_close(r, pr, 3.0) for pr in prose_rects):
+                continue
+        if r.width < 6.0 and r.height < 6.0:
+            continue
+        if any(pr.contains(r) and _rect_area(r) < _rect_area(pr) * 0.35 for pr in prose_rects):
+            continue
+        prim_cnt = max(1, len(d.get("items") or []))
+        cand_items.append((r, prim_cnt))
+
+    if not cand_items:
+        return []
+
+    n = len(cand_items)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if _rects_close(cand_items[i][0], cand_items[j][0], merge_margin):
+                _union(i, j)
+
+    groups: Dict[int, List[Tuple[Any, int]]] = {}
+    for i in range(n):
+        groups.setdefault(_find(i), []).append(cand_items[i])
+
+    label_rects: List[Any] = []
+    for blk in page.get_text("blocks") or []:
+        if len(blk) < 7 or blk[6] != 0:
+            continue
+        r = _display_bbox_for_page(page, (blk[0], blk[1], blk[2], blk[3])) & page_rect
+        if r.is_empty or r.y1 <= header_y or r.y0 >= footer_y:
+            continue
+        if any(pr == r for pr in prose_rects):
+            continue
+        txt = str(blk[4] or "").strip()
+        if txt and len(txt) <= 60:
+            label_rects.append(r)
+
+    results: List[Any] = []
+    for items in groups.values():
+        total_prims = sum(cnt for _, cnt in items)
+        if total_prims < min_primitives:
+            continue
+        bbox = fitz.Rect(items[0][0])
+        for r, _ in items[1:]:
+            bbox |= r
+        if bbox.width < min_width or bbox.height < min_height:
+            continue
+        if _rect_area(bbox) > page_area * 0.85:
+            continue
+        for lr in label_rects:
+            if _rects_close(bbox, lr, 10.0) and not any(pr.intersects(lr) for pr in prose_rects):
+                bbox |= lr
+        padded = fitz.Rect(
+            max(page_rect.x0, bbox.x0 - padding),
+            max(page_rect.y0, bbox.y0 - padding),
+            min(page_rect.x1, bbox.x1 + padding),
+            min(page_rect.y1, bbox.y1 + padding),
+        )
+        results.append(padded)
+
+    results.sort(key=lambda r: (round(r.y0, 1), round(r.x0, 1)))
+    return results
+
+
+def extract_vector_diagram_crops(
+    page: Any,
+    out_dir: Path,
+    prefix: str,
+    dpi: int = 180,
+    max_width_px: int = 1500,
+    exclude_rects: Optional[Sequence[Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Crop clustered vector diagram regions on a PDF page into tight trimmed PNGs."""
+    regions = cluster_vector_diagrams(page)
+    if exclude_rects:
+        regions = [r for r in regions if all(_rect_overlap_ratio(r, er) < 0.25 for er in exclude_rects)]
+    if not regions:
+        return []
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scale = dpi / 72.0
+    mat = fitz.Matrix(scale, scale)
+    crops: List[Dict[str, Any]] = []
+    for idx, rect in enumerate(regions, 1):
+        pix = page.get_pixmap(matrix=mat, clip=rect, alpha=False)
+        im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        light, quant = image_color_complexity(im)
+        if quant < 2 or light >= 0.99:
+            continue
+        im = cap_image_width(trim_near_white(im), max_width_px=max_width_px)
+        fname = f"{prefix}_vec{idx}.png"
+        out_path = out_dir / fname
+        im.save(str(out_path), format="PNG", optimize=True)
+        crops.append({
+            "file": fname,
+            "kind": "pdf_vector_crop",
+            "bbox": [round(rect.x0, 1), round(rect.y0, 1), round(rect.x1, 1), round(rect.y1, 1)],
+            "width_px": im.width,
+            "height_px": im.height,
+        })
+    return crops
+
+
 def render_page_fitz_pil(page: Any, scale: float = 2.0) -> Image.Image:
     mat = fitz.Matrix(scale, scale)
     pix = page.get_pixmap(matrix=mat, alpha=False)
@@ -941,7 +1132,16 @@ def build_compact_shard_text(
                     red_next = set(dedup_phrases(list(next_slide.get("red_spans") or []), max_items=12))
                     ul_i = set(dedup_phrases(list(slide.get("underline_spans") or []), max_items=12))
                     ul_next = set(dedup_phrases(list(next_slide.get("underline_spans") or []), max_items=12))
-                    cues_preserved = red_i.issubset(red_next) and ul_i.issubset(ul_next)
+                    note_i = str(slide.get("speaker_notes") or "").strip()
+                    note_next = str(next_slide.get("speaker_notes") or "").strip()
+                    tbl_i = slide.get("tables") or []
+                    tbl_next = next_slide.get("tables") or []
+                    cues_preserved = (
+                        red_i.issubset(red_next)
+                        and ul_i.issubset(ul_next)
+                        and ((not note_i) or (note_i in note_next))
+                        and ((not tbl_i) or (tbl_i == tbl_next))
+                    )
 
                     if figs_ok and cues_preserved:
                         out_lines.append(f"[P{p_no}] (动画展开，完整见P{next_p_no})")
@@ -950,6 +1150,13 @@ def build_compact_shard_text(
 
             norm_text = "\n".join(lines_i)
             out_lines.append(f"[P{p_no}] {norm_text}" if norm_text else f"[P{p_no}]")
+
+            for t_idx, tbl in enumerate(slide.get("tables") or [], 1):
+                if isinstance(tbl, dict):
+                    out_lines.append(f"!TABLE {t_idx}: headers={tbl.get('headers', [])}")
+                    for row in tbl.get("rows") or []:
+                        if isinstance(row, list):
+                            out_lines.append(f"  | {' | '.join(str(c) for c in row)} |")
 
             red_items = dedup_phrases(list(slide.get("red_spans") or []), max_items=12)
             ul_items = dedup_phrases(list(slide.get("underline_spans") or []), max_items=12)
@@ -964,6 +1171,8 @@ def build_compact_shard_text(
                 out_lines.append(f"!UL: {' | '.join(ul_items)}")
             if bold_items:
                 out_lines.append(f"!BOLD: {' | '.join(bold_items)}")
+            if str(slide.get("speaker_notes") or "").strip():
+                out_lines.append(f"!NOTE: {str(slide['speaker_notes']).strip()}")
             if figs_i:
                 fig_parts: List[str] = []
                 for fig_rel in figs_i:
@@ -977,6 +1186,9 @@ def build_compact_shard_text(
                             pass
                     fig_parts.append(fig_rel)
                 out_lines.append(f"!FIG: {', '.join(fig_parts)}")
+            fb_reasons = slide.get("fallback_reasons") or []
+            if slide.get("needs_visual_fallback") and fb_reasons:
+                out_lines.append(f"!FALLBACK: {', '.join(str(r) for r in fb_reasons)}")
         out_lines.append("")
 
     return "\n".join(out_lines).rstrip() + "\n", anim_folded
@@ -1166,6 +1378,7 @@ def _extract_pdf_with_fitz(
 
         extracted_figs: List[str] = []
         figure_hashes: List[str] = []
+        raster_clip_rects: List[Any] = []
         seen_xrefs_on_page: Set[int] = set()
         img_infos = page.get_image_info(xrefs=True)
         fig_seq = 0
@@ -1177,6 +1390,9 @@ def _extract_pdf_with_fitz(
             if cropped_im is None:
                 continue
             seen_xrefs_on_page.add(xref)
+            disp_r = _display_bbox_for_page(page, info.get("bbox", (0, 0, 0, 0))) & page.rect
+            if not disp_r.is_empty:
+                raster_clip_rects.append(disp_r)
             fig_seq += 1
             out_fig = ch_assets_dir / f"{slug}_p{p_no:03d}_fig{fig_seq}.png"
             cropped_im.save(out_fig, format="PNG", optimize=True)
@@ -1189,7 +1405,33 @@ def _extract_pdf_with_fitz(
             if page_review_map is not None:
                 page_review_map.setdefault(p_no, []).append(rev_entry)
 
-        figure_kind = "embedded_crop" if extracted_figs else "none"
+        # Tight PyMuPDF vector diagram region clustering (excludes headers, footers & body-prose columns)
+        vec_crops: List[Dict[str, Any]] = []
+        if assets_mode == "curated" or not extracted_figs:
+            vec_crops = extract_vector_diagram_crops(
+                page,
+                ch_assets_dir,
+                prefix=f"{slug}_p{p_no:03d}",
+                dpi=max(144, int(round(scale * 72))),
+                exclude_rects=raster_clip_rects,
+            )
+            for v_idx, vc in enumerate(vec_crops, 1):
+                out_vec = ch_assets_dir / vc["file"]
+                rel_vec = _rel_to_workspace(out_vec, workspace)
+                extracted_figs.append(rel_vec)
+                figure_hashes.append("sha1:" + hashlib.sha1(out_vec.read_bytes()).hexdigest()[:16])
+                ch_curated_rel.append(rel_vec)
+                rev_entry = (out_vec, f"{rel_vec} ({rel_file} P{p_no} 矢量簇{v_idx})")
+                review_inputs.append(rev_entry)
+                if page_review_map is not None:
+                    page_review_map.setdefault(p_no, []).append(rev_entry)
+
+        if vec_crops and not raster_clip_rects:
+            figure_kind = "pdf_vector_crop"
+        elif extracted_figs:
+            figure_kind = "embedded_crop"
+        else:
+            figure_kind = "none"
         has_visual = bool(extracted_figs)
         slide_rel_png = ""
         theme = "light"
@@ -1307,6 +1549,144 @@ def _extract_pdf_with_qt(
     return pages_data
 
 
+def _scan_pptx_meta(pptx_path: Path) -> Tuple[int, str, str]:
+    """Return (slide_count, first_title, status) for a .pptx deck without extracting media."""
+    if not PPTX_AVAILABLE or _PptxPresentation is None:
+        return 0, "", "pptx_unavailable"
+    try:
+        prs = _PptxPresentation(str(pptx_path))
+        cnt = len(prs.slides)
+        first_line = ""
+        if cnt > 0:
+            s0 = prs.slides[0]
+            try:
+                if s0.shapes.title and s0.shapes.title.has_text_frame:
+                    first_line = s0.shapes.title.text_frame.text.strip()[:80]
+            except Exception:
+                pass
+            if not first_line:
+                for sh in s0.shapes:
+                    if getattr(sh, "has_text_frame", False):
+                        txt = sh.text_frame.text.strip()
+                        if txt:
+                            first_line = txt.splitlines()[0].strip()[:80]
+                            break
+        return cnt, first_line, "ok" if cnt > 0 else "empty"
+    except Exception as exc:
+        return 0, "", f"load_error:{exc}"
+
+
+def _extract_pptx_native(
+    pptx_path: Path,
+    rel_file: str,
+    slug: str,
+    ch_assets_dir: Path,
+    workspace: Path,
+    meta_dir: Path,
+    scale: float,
+    com_fallback: bool,
+    force: bool,
+    ch_slides_rel: List[str],
+    ch_curated_rel: List[str],
+    review_inputs: List[Tuple[Path, str]],
+    page_review_map: Optional[Dict[int, List[Tuple[Path, str]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Extract native .pptx slides (speaker notes, exact run emphasis, tables, lossless media)."""
+    deck = extract_pptx(pptx_path, assets_dir=ch_assets_dir, chapter_slug=slug)
+    fallback_png_map: Dict[int, Path] = {}
+    fb_slides = deck.get("fallback_slides") or []
+    if com_fallback and fb_slides and fitz is not None:
+        try:
+            conv_root = meta_dir / "converted_pdfs"
+            converted, _fails = convert_ppts_to_pdf([pptx_path], workspace, conv_root, force=force)
+            if converted:
+                fb_pdf = converted[0]
+                for s_no in fb_slides:
+                    fb_png = ch_assets_dir / f"{slug}_s{int(s_no):03d}_fallback.png"
+                    rendered = _render_single_page_on_demand(fb_pdf, int(s_no), fb_png, scale=scale)
+                    if rendered is not None:
+                        fallback_png_map[int(s_no)] = rendered
+        except Exception as exc:
+            print(f"[WARN] PPTX 复杂页视觉回退失败（已保留原生抽取结果）: {rel_file} -> {exc}", file=sys.stderr)
+
+    pages_data: List[Dict[str, Any]] = []
+    for sl in deck.get("slides") or []:
+        s_num = int(sl["slide_num"])
+        text_lines: List[str] = []
+        title = str(sl.get("title") or "").strip()
+        if title:
+            text_lines.append(title)
+        for p in sl.get("paragraphs") or []:
+            if p.get("is_title"):
+                continue
+            indent = "  " * int(p.get("level", 0) or 0)
+            ptxt = str(p.get("text") or "").strip()
+            if ptxt:
+                text_lines.append(f"{indent}{ptxt}")
+        full_text = "\n".join(text_lines).strip()
+
+        extracted_figs: List[str] = []
+        figure_hashes: List[str] = []
+        img_size = [0, 0]
+        for m_idx, img in enumerate(sl.get("images") or [], 1):
+            fname = str(img.get("file") or "").strip()
+            if not fname:
+                continue
+            fp = ch_assets_dir / fname
+            if not fp.exists():
+                continue
+            rel_fig = _rel_to_workspace(fp, workspace)
+            if rel_fig not in extracted_figs:
+                extracted_figs.append(rel_fig)
+                figure_hashes.append(f"sha256:{img.get('sha256', '')}")
+            if rel_fig not in ch_curated_rel:
+                ch_curated_rel.append(rel_fig)
+            if img_size == [0, 0]:
+                img_size = [int(img.get("width_px", 0) or 0), int(img.get("height_px", 0) or 0)]
+            rev_entry = (fp, f"{rel_fig} ({rel_file} S{s_num} 原图{m_idx})")
+            review_inputs.append(rev_entry)
+            if page_review_map is not None:
+                page_review_map.setdefault(s_num, []).append(rev_entry)
+
+        fb_png = fallback_png_map.get(s_num)
+        if fb_png is not None and fb_png.exists():
+            rel_fb = _rel_to_workspace(fb_png, workspace)
+            extracted_figs.append(rel_fb)
+            figure_hashes.append("sha1:" + hashlib.sha1(fb_png.read_bytes()).hexdigest()[:16])
+            ch_slides_rel.append(rel_fb)
+            ch_curated_rel.append(rel_fb)
+            rev_entry = (fb_png, f"{rel_fb} ({rel_file} S{s_num} 复杂页回退)")
+            review_inputs.append(rev_entry)
+            if page_review_map is not None:
+                page_review_map.setdefault(s_num, []).append(rev_entry)
+
+        clues = sl.get("emphasis_clues") or {}
+        if extracted_figs:
+            fig_kind = "pptx_media" if sl.get("images") else "slide_fallback"
+        else:
+            fig_kind = "none"
+        pages_data.append({
+            "page": s_num,
+            "source_type": "pptx_native",
+            "image": extracted_figs[0] if extracted_figs else "",
+            "extracted_figures": extracted_figs,
+            "figure_hashes": figure_hashes,
+            "has_visual_figure": bool(extracted_figs),
+            "figure_kind": fig_kind,
+            "theme": "light",
+            "size": img_size,
+            "red_spans": dedup_phrases(list(clues.get("red") or [])),
+            "bold_spans": dedup_phrases(list(clues.get("bold") or [])),
+            "underline_spans": dedup_phrases(list(clues.get("underline") or [])),
+            "speaker_notes": str(sl.get("speaker_notes") or "").strip(),
+            "tables": list(sl.get("tables") or []),
+            "needs_visual_fallback": bool(sl.get("needs_visual_fallback")),
+            "fallback_reasons": list(sl.get("fallback_reasons") or []),
+            "text": full_text,
+        })
+    return pages_data
+
+
 def _compute_chapter_fingerprint(
     items: Sequence[Dict[str, Any]],
     workspace: Path,
@@ -1320,6 +1700,8 @@ def _compute_chapter_fingerprint(
         "shard_max_pages": int(args.shard_max_pages),
         "review_grid": args.review_grid,
         "review_format": args.review_format,
+        "prefer_pdf": bool(getattr(args, "prefer_pdf", False)),
+        "com_fallback": bool(getattr(args, "com_fallback", False)),
         "anim_specs": anim_specs,
         "files": [],
     }
@@ -1328,6 +1710,7 @@ def _compute_chapter_fingerprint(
         st = p.stat() if p.exists() else None
         payload["files"].append([
             it["file"],
+            it.get("source_type", "pdf"),
             st.st_size if st else -1,
             st.st_mtime_ns if st else -1,
         ])
@@ -1356,15 +1739,17 @@ def _purge_stale_chapter_outputs(shards_dir: Path, review_dir: Path, ch_key: str
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Preprocess course PDF/PPT slides into curated figures, emphasis cues & compact shards (v4.5).")
-    parser.add_argument("--workspace", default=".", help="Workspace root directory containing PDF/PPT slides.")
+    parser = argparse.ArgumentParser(description="Preprocess course PPTX/PPT/PDF slides into curated figures, speaker notes, vector crops, emphasis cues & compact shards (course ppt v5).")
+    parser.add_argument("--workspace", default=".", help="Workspace root directory containing PDF/PPT/PPTX slides.")
     parser.add_argument("--meta-dir", default="", help="Temp metadata output dir (default: <workspace>/.tmp/notes_build).")
     parser.add_argument("--assets-dir", default="", help="Extracted assets dir (default: <workspace>/assets).")
     parser.add_argument("--pattern", default="*.pdf", help="Filename glob filter for PDF discovery.")
     parser.add_argument("--recursive", action="store_true", default=True, help="Search subdirectories recursively.")
     parser.add_argument("--no-recursive", action="store_false", dest="recursive", help="Disable recursive search.")
     parser.add_argument("--index-only", action="store_true", help="Scan inventory and page counts only without extracting images.")
-    parser.add_argument("--auto-convert-ppt", action="store_true", help="Auto-convert discovered .ppt/.pptx files into <meta-dir>/converted_pdfs/ before extraction.")
+    parser.add_argument("--auto-convert-ppt", action="store_true", help="Auto-convert discovered .ppt (and fallback .pptx if python-pptx unavailable or complex slides flagged) into <meta-dir>/converted_pdfs/.")
+    parser.add_argument("--com-fallback", action="store_true", help="Alias for --auto-convert-ppt: convert legacy .ppt via PowerPoint/WPS/LibreOffice and render flagged complex .pptx slides.")
+    parser.add_argument("--prefer-pdf", action="store_true", help="When both foo.pptx and foo.pdf exist, prefer PDF rendering over native python-pptx extraction.")
     parser.add_argument("--chapters", default="", help="Optional chapter filter e.g. '1,2,4' or '1-3'.")
     parser.add_argument("--scale", type=float, default=2.0, help="PDF render DPI scale factor (default 2.0).")
     parser.add_argument(
@@ -1419,15 +1804,37 @@ def main() -> int:
         workspace, args.pattern, args.recursive, excluded_rel_paths=compiled_splits
     )
 
-    # Track logical display relative path -> actual PDF path on disk (supports converted_pdfs outside source tree)
-    pdf_records: List[Tuple[Path, str]] = [(p, _rel_to_workspace(p, workspace)) for p in pdf_files]
+    want_com = bool(args.auto_convert_ppt) or bool(args.com_fallback)
+    use_native_pptx = PPTX_AVAILABLE and (not bool(args.prefer_pdf))
 
-    if ppt_files and args.auto_convert_ppt:
-        existing_stems = {p.with_suffix("").relative_to(workspace).as_posix().lower() for p in pdf_files}
+    pptx_files = [p for p in ppt_files if p.suffix.lower() == ".pptx"]
+    legacy_ppt_files = [p for p in ppt_files if p.suffix.lower() == ".ppt"]
+
+    # Track (abs_path, logical_rel_path, source_type: 'pdf' | 'pptx_native')
+    source_records: List[Tuple[Path, str, str]] = []
+    native_pptx_stems: Set[str] = set()
+    if use_native_pptx and pptx_files:
+        for pp in pptx_files:
+            native_pptx_stems.add(pp.with_suffix("").relative_to(workspace).as_posix().lower())
+            source_records.append((pp, _rel_to_workspace(pp, workspace), "pptx_native"))
+
+    for p in pdf_files:
+        stem_key = p.with_suffix("").relative_to(workspace).as_posix().lower()
+        if stem_key in native_pptx_stems:
+            continue
+        source_records.append((p, _rel_to_workspace(p, workspace), "pdf"))
+
+    if want_com:
+        covered_stems = {
+            p.with_suffix("").relative_to(workspace).as_posix().lower()
+            for p, _rel, stype in source_records
+            if stype in ("pdf", "pptx_native")
+        }
+        to_convert = (legacy_ppt_files if use_native_pptx else ppt_files)
         to_convert = [
             pp
-            for pp in ppt_files
-            if pp.with_suffix("").relative_to(workspace).as_posix().lower() not in existing_stems
+            for pp in to_convert
+            if pp.with_suffix("").relative_to(workspace).as_posix().lower() not in covered_stems
         ]
         if to_convert:
             conv_root = meta_dir / "converted_pdfs"
@@ -1439,44 +1846,62 @@ def main() -> int:
                     logical_rel = cp.resolve().relative_to(conv_root.resolve()).as_posix()
                 except ValueError:
                     logical_rel = _rel_to_workspace(cp, workspace)
-                pdf_records.append((cp, logical_rel))
-            pdf_records.sort(key=lambda pair: natural_sort_key(pair[1]))
-            if conv_failures and not pdf_records:
+                source_records.append((cp, logical_rel, "pdf"))
+            if conv_failures and not source_records:
                 print("[ERROR] 所有 .ppt/.pptx 自动转 PDF 均失败。")
                 return 2
 
-    if ppt_files and not pdf_records:
-        print("[NOTICE] 未发现 PDF 课件，但检测到以下 .ppt/.pptx 文件：")
-        for pp in ppt_files[:20]:
-            print(f"  - {_rel_to_workspace(pp, workspace)}")
-        print("可加传 --auto-convert-ppt 自动调用 PowerPoint/WPS/LibreOffice 转为 PDF，或先手动导出 PDF 后重试。")
-        return 2
-    if ppt_files and pdf_records:
-        print(f"[INFO] 发现 {len(pdf_records)} 份 PDF 课件（另有 {len(ppt_files)} 份 .ppt/.pptx 文件，本次以 PDF 为主）。")
+    source_records.sort(key=lambda tup: natural_sort_key(tup[1]))
 
-    if not pdf_records:
-        print(f"[ERROR] 在 {workspace} 未找到任何可用的 PDF 课件。")
+    if legacy_ppt_files and not source_records:
+        print("[NOTICE] 未发现 PDF/PPTX 课件，但检测到以下旧版 .ppt 文件：")
+        for pp in legacy_ppt_files[:20]:
+            print(f"  - {_rel_to_workspace(pp, workspace)}")
+        print("可加传 --com-fallback（或 --auto-convert-ppt）自动调用 PowerPoint/WPS/LibreOffice 转为 PDF。")
+        return 2
+    if pptx_files and not use_native_pptx and not source_records:
+        print("[NOTICE] 未发现 PDF 课件，且当前未启用原生 PPTX 解析：")
+        for pp in pptx_files[:20]:
+            print(f"  - {_rel_to_workspace(pp, workspace)}")
+        print("可安装 python-pptx 或加传 --auto-convert-ppt 自动转换后重试。")
+        return 2
+    if ppt_files and source_records:
+        n_native = sum(1 for _, _, t in source_records if t == "pptx_native")
+        n_pdf = sum(1 for _, _, t in source_records if t == "pdf")
+        print(f"[INFO] 发现 {n_native} 份原生 PPTX + {n_pdf} 份 PDF 课件。")
+
+    if not source_records:
+        print(f"[ERROR] 在 {workspace} 未找到任何可用的 PPTX/PPT/PDF 课件。")
         return 1
 
-    if fitz is None and not _QT_AVAILABLE:
+    has_pdf_inputs = any(t == "pdf" for _, _, t in source_records)
+    if has_pdf_inputs and fitz is None and not _QT_AVAILABLE:
         print("[ERROR] 当前环境既缺少 PyMuPDF (fitz) 也缺少 PySide6，请先安装 pymupdf 或使用含依赖的解释器。")
         return 1
 
-    engine_name = "PyMuPDF (fitz)" if fitz is not None else "PySide6.QtPdf"
-    print(f"[INFO] PDF 解析引擎：{engine_name}｜配图提取模式：{args.assets_mode}")
+    engine_name = (
+        "python-pptx + PyMuPDF (fitz)"
+        if (use_native_pptx and fitz is not None and any(t == "pptx_native" for _, _, t in source_records))
+        else ("PyMuPDF (fitz)" if fitz is not None else ("python-pptx" if use_native_pptx else "PySide6.QtPdf"))
+    )
+    print(f"[INFO] 课件解析引擎：{engine_name}｜配图提取模式：{args.assets_mode}")
 
     inventory_items: List[Dict[str, Any]] = []
     grouped_pdfs: Dict[int, List[Dict[str, Any]]] = {}
     total_pages = 0
 
-    for idx, (pdf_path, rel) in enumerate(pdf_records, 1):
-        ch_num = infer_chapter_num(rel, fallback=1 if len(pdf_records) == 1 else idx)
-        page_cnt, first_line, status = _scan_pdf_meta(pdf_path)
+    for idx, (src_path, rel, src_type) in enumerate(source_records, 1):
+        ch_num = infer_chapter_num(rel, fallback=1 if len(source_records) == 1 else idx)
+        if src_type == "pptx_native":
+            page_cnt, first_line, status = _scan_pptx_meta(src_path)
+        else:
+            page_cnt, first_line, status = _scan_pdf_meta(src_path)
 
         item = {
             "chapter_num": ch_num,
             "file": rel,
-            "abs_path": str(pdf_path.resolve()),
+            "source_type": src_type,
+            "abs_path": str(src_path.resolve()),
             "pages": page_cnt,
             "first_line": first_line,
             "status": status,
@@ -1490,7 +1915,7 @@ def main() -> int:
         "workspace": str(workspace),
         "engine": engine_name,
         "assets_mode": args.assets_mode,
-        "total_pdfs": len(pdf_records),
+        "total_pdfs": len(source_records),
         "total_pages": total_pages,
         "chapters": {
             str(k): [{kk: vv for kk, vv in it.items() if kk != "abs_path"} for it in v]
@@ -1502,12 +1927,12 @@ def main() -> int:
     atomic_write_json(meta_dir / "inventory_summary.json", summary, indent=2)
 
     state.setdefault("prep", {})["inventory"] = str(meta_dir / "inventory_summary.json")
-    state["prep"]["total_pdfs"] = len(pdf_records)
+    state["prep"]["total_pdfs"] = len(source_records)
     state["prep"]["total_pages"] = total_pages
     state["prep"]["assets_mode"] = args.assets_mode
     save_build_state(meta_dir, state)
 
-    print(f"=== 课件目录扫描完成：共 {len(pdf_records)} 份 PDF，合计 {total_pages} 页，归为 {len(grouped_pdfs)} 章 ===")
+    print(f"=== 课件目录扫描完成：共 {len(source_records)} 份课件，合计 {total_pages} 页，归为 {len(grouped_pdfs)} 章 ===")
     for ch_num, items in sorted(grouped_pdfs.items()):
         ch_pages = sum(x["pages"] for x in items)
         print(f"  第 {ch_num:02d} 章: {len(items)} 份课件, {ch_pages} 页 -> {[x['file'] for x in items]}")
@@ -1602,7 +2027,24 @@ def main() -> int:
             slug = make_unique_slug(pdf_path.stem, rel_file, used_slugs)
             per_doc_rev: List[Tuple[Path, str]] = []
             per_page_rev: Dict[int, List[Tuple[Path, str]]] = {}
-            if fitz is not None:
+            src_type = str(item.get("source_type") or "pdf")
+            if src_type == "pptx_native":
+                pages_data = _extract_pptx_native(
+                    pdf_path,
+                    rel_file,
+                    slug,
+                    ch_assets_dir,
+                    workspace,
+                    meta_dir,
+                    args.scale,
+                    want_com,
+                    args.force,
+                    ch_slides_rel,
+                    ch_curated_rel,
+                    per_doc_rev,
+                    page_review_map=per_page_rev,
+                )
+            elif fitz is not None:
                 pages_data = _extract_pdf_with_fitz(
                     pdf_path,
                     rel_file,
@@ -1638,6 +2080,7 @@ def main() -> int:
             cand_visual_pages.extend(p["page"] for p in pages_data if p.get("has_visual_figure"))
             raw_docs.append({
                 "file": rel_file,
+                "source_type": src_type,
                 "pages": len(pages_data),
                 "slides": pages_data,
             })
@@ -1717,17 +2160,33 @@ def main() -> int:
                 for d in shard_docs
                 for s in d.get("slides", [])
             )
+            shard_notes_cnt = sum(
+                1
+                for d in shard_docs
+                for s in d.get("slides", [])
+                if str(s.get("speaker_notes") or "").strip()
+            )
+            shard_fb = [
+                s.get("page")
+                for d in shard_docs
+                for s in d.get("slides", [])
+                if s.get("needs_visual_fallback")
+            ]
             shard_entry: Dict[str, Any] = {
                 "shard_id": shard_id,
                 "chapter_num": ch_num,
                 "files": [d["file"] for d in shard_docs],
+                "source_types": sorted({str(d.get("source_type") or "pdf") for d in shard_docs}),
                 "pages": sum(int(d.get("pages", 0)) for d in shard_docs),
                 "figure_count": shard_fig_count,
+                "slides_with_notes": shard_notes_cnt,
                 "text_file": _rel_to_workspace(shard_txt_path, workspace),
                 "review_sheets": [_rel_to_workspace(s, workspace) for s in shard_sheets],
                 "anim_folded_pages": anim_folded,
                 "text_bytes": text_bytes,
             }
+            if shard_fb:
+                shard_entry["fallback_slides"] = shard_fb
             if len(shard_docs) == 1 and shard_docs[0].get("page_range"):
                 shard_entry["page_range"] = shard_docs[0]["page_range"]
             shard_entries.append(shard_entry)

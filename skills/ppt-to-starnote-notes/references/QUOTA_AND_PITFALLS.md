@@ -1,4 +1,4 @@
-# 省流上下文隔离与工程避坑速查（v4.5）
+# 省流上下文隔离与工程避坑速查（course ppt v5）
 
 > 本文档供按需查阅上下文优化清单、Matplotlib 绘图防重叠与 PDF/Web 排障细节；主流程见 [SKILL.md](../SKILL.md)，写作规范见 [WORKER_PROMPT_SPEC.md](WORKER_PROMPT_SPEC.md)。
 
@@ -37,5 +37,6 @@
 - 分组大框必须传 `zorder=1`；优先复用 `plot_style.draw_card()`、`draw_table_grid()`、`draw_arrow()`、`save_fig()`。
 
 ### 4. 离线网页版（`--web`）排障
-- 默认内嵌压缩 WebP（无编码器时回退 JPEG）为单个 `.html` 文件；仅需要外置资源目录时传 `--external-assets`。
+- **离线网页版（`--web`）排障与交互能力**：默认内嵌压缩 WebP（无编码器时回退 JPEG）为单个 `.html` 文件（零外链 CDN），内置盲刷自测、`localStorage` 掌握度与错题本、多维筛选栏、快捷键（`j`/`k`/`Space`/`m`/`w`/`/`）、暗黑模式及打印强制浅色 `@media print`；仅需要外置资源目录时传 `--external-assets`。
+- **原生 PPTX 与矢量聚类**：`.pptx` 默认走 `python-pptx` 原生无损抽取（含 `!NOTE:` 讲师备注、`!TABLE` 与无损原图），同名 `.pdf` 存在时可用 `--prefer-pdf` 切回 PDF；PDF 矢量图自动执行旋转感知区域聚类紧裁切（`pdf_vector_crop`）。
 - 验收时核验 `verify_web_output()` 0 死链、DOM ID 唯一，并用 `node --check` 复核内嵌 `<script>` 语法正确。

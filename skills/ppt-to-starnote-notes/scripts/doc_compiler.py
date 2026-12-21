@@ -166,7 +166,7 @@ def load_course_config(
     course_name = course_name_arg or cfg.get("course_name") or (workspace.name if workspace.name not in (".", "") else "课程")
     cfg["course_name"] = course_name
     cfg["subtitle"] = cfg.get("subtitle") or "StarNote 精选配图 · 重点高亮 · 教练合一复习笔记"
-    cfg["author"] = cfg.get("author") or "ppt-to-starnote-notes"
+    cfg["author"] = cfg.get("author") or "course ppt v5"
     cfg["out_prefix"] = out_prefix_arg or cfg.get("out_prefix") or f"{course_name}复习笔记"
     cfg["six_dim_index"] = cfg.get("six_dim_index") or DEFAULT_SIX_DIM_INDEX
     cfg["appendix"] = cfg.get("appendix") if isinstance(cfg.get("appendix"), dict) else {}
@@ -1264,12 +1264,14 @@ def build_study_blocks(
                             normal_buf.append({"file": rel_f, "caption": cap})
                     _flush_norm()
                     for aimg in a_l:
-                        rel_f = str(aimg.get("file", "") or "").replace("\\", "/").strip()
-                        if not rel_f:
-                            continue
                         cap = strip_rich_markup(aimg.get("caption", "非原图") or "").strip()
                         if aimg.get("legend") and len(str(aimg["legend"])) <= 45:
                             cap = f"{cap}（{strip_rich_markup(aimg['legend'])}）"
+                        rel_f = str(aimg.get("file", "") or "").replace("\\", "/").strip()
+                        if not rel_f:
+                            if isinstance(aimg.get("svg_spec"), dict):
+                                blocks.append({"type": "card", "bg": "#ECFDF5", "accent": "#14532D", "lines": [(f"[内联矢量图（Qt 回退略）] {cap}", False, "#14532D")]})
+                            continue
                         blocks.append({"type": "image", "file": rel_f, "caption": cap, "max_h": 520, "is_aux": True})
 
                 def_txt = _join_block_val(kp.get("definition"))
@@ -1387,6 +1389,15 @@ def build_study_blocks(
                             co_lines.append((ln, False, "#1F2937"))
                     if co_lines:
                         blocks.append({"type": "card", "bg": bg_c, "accent": acc_c, "lines": co_lines})
+
+                if kp.get("teacher_notes"):
+                    tn_raw = kp["teacher_notes"]
+                    tn_list = [tn_raw] if isinstance(tn_raw, str) else list(tn_raw)
+                    tn_lines = [("讲师备注与课堂提示", True, "#0F766E")] + [
+                        (strip_rich_markup(x), False, "#1F2937") for x in tn_list if str(x or "").strip()
+                    ]
+                    if len(tn_lines) > 1:
+                        blocks.append({"type": "card", "bg": "#F0FDFA", "accent": "#0F766E", "lines": tn_lines})
 
                 for iex_idx, iex in enumerate(kp.get("exercises", []) or [], 1):
                     if isinstance(iex, dict):
@@ -1749,7 +1760,7 @@ def _resolve_pdf_engine(requested: str, want_print_toc: bool) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Compile validated chapter JSONs into PDF-first StarNote .pdf (2/3-level outlines), optional interactive Web HTML (--web), and on-demand .docx (--with-docx)."
+        description="Compile validated chapter JSONs into PDF-first course ppt v5 StarNote .pdf (MathML, inline SVG, 2/3-level outlines), interactive offline quiz Web HTML (--web), and on-demand .docx (--with-docx)."
     )
     parser.add_argument("--workspace", default=".", help="Workspace root directory.")
     parser.add_argument("--meta-dir", default="", help="Metadata dir (default: <workspace>/.tmp/notes_build).")

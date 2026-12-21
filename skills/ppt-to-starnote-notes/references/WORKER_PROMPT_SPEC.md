@@ -24,7 +24,9 @@
       "examples": ["叙述举例"], "pitfalls": ["避坑"],
       "callouts": [{"style": "exam", "heading": "考法", "content": "..."}],
       "original_images": [{"file": "assets/ch04/x.png", "caption": "注", "source": "P5", "after": "fields"}],
-      "aux_figures": [], "exercises": [], "exercise_refs": []
+      "aux_figures": [{"caption": "非原图 · 分组转发流程", "after": "mechanism", "svg_spec": {"kind": "flow", "title": "转发流程", "nodes": [{"label": "查表", "desc": "最长前缀匹配"}, {"label": "转发", "desc": "发往下一跳"}]}}],
+      "teacher_notes": ["可选：提炼自 !NOTE: 的讲师口头补充与考法提示"],
+      "exercises": [], "exercise_refs": []
     }],
     "exercises": [], "exercise_refs": []
   }],
@@ -36,7 +38,8 @@
 
 ## 3. 大白话傻瓜式讲解、认知闭环与高亮
 - **大白话讲解（默认风格）**：告别学术黑话，每个新概念先用 1 句生活类比说清“像什么、解决什么痛点”，再自然挂上标准考试术语；理论与实验/代码融合，核心代码拆段加逐行大白话中文注释，并点出“漏写/写错会报啥错”（辅助性重复样板如大量 getter/setter 用简明文字说明结构即可，禁写`略。`）。
-- **顺序**：`definition` → `mechanism` → `steps`（仅严格流程）→ `formulas`/`code`/`fields`/`tables` → `examples` → `pitfalls` → `callouts`（`exam`/`tip`/`warn`/`note`，**勿与 `pitfalls` 重复**）→ `exercises`/`exercise_refs`。
+- **顺序**：`definition` → `mechanism` → `steps`（仅严格流程）→ `formulas`/`code`/`fields`/`tables` → `examples` → `pitfalls` → `callouts`（`exam`/`tip`/`warn`/`note`，**勿与 `pitfalls` 重复**）→ `teacher_notes` → `exercises`/`exercise_refs`。
+- **公式与讲师备注**：数学公式直接写 LaTeX（行内 `$...$`、独立 `$$...$$`），编译器 100% 离线转为原生 MathML Core；原生 `.pptx` 分片中的 `!NOTE:` 务必提炼写入 `kp.teacher_notes` 或习题 `teacher_hint`。
 - **高亮**（参考 `!UL:`/`!RED:`/`!BOLD:`）：`++下划线++` 为主力；`**加粗**` 同词 `<= 10` 次/章（模拟题解析中尤其避免同词反复加粗）；`==标红==` `<= 1.2` 处/千字且少于下划线（解析区建议不加标红）。
 - **禁令**：禁 `###`/```` ``` ````/`|---|`/反引号（仅 `kp.code` 允许）及 `见PPT`/`同上`/`略。`（`kp.code` 内同样严禁 `// 略。`/`// 见PPT` 偷懒注释）；表达式 `++obj.val`、`ptr->cnt++`、`++i++`、`a==b`、`2**3`、`x < 10 且 y > 5`、`vector<int>` 均受自动保护，编程比较符仍建议两侧留空格（如 `u == null`）提升可读性。
 
@@ -48,7 +51,7 @@
   3. **每章综合题库（`chapter.mock_exercises`）**：汇集本章课程题库原题、老师问答题原题及补齐课程全部考试题型的 `【模拟题·章末巩固】`/`【模拟题·押题】`，**每题必填 `related_kp`**（如 `"4.3.3"` 或 `["3.3.1", "3.3.2"]`），自动生成 PDF/网页双向一键快跳（`关联 X.X.X` ↔ `对应模拟练习`）。
 - **保姆级解析铁律**：每道题 `explanation` 按 `\n` 分段写清 `【大白话秒懂】` + `【逐项排雷（A/B/C/D 全拆）/ 逐空上下文推导 / 分步采分点】` + `【考场秒记】`；含代码题须像电脑一样按步骤慢动作演一遍执行结果。
 - **教材题（`exercise_refs`）**：仅记题号/出处/大纲提示，**禁编造题干答案**。
-- **配图**：结合 `!FIG: (WxH)` 与审阅图筛选，纯文字页不截图；所有 `file` 必须为工作区相对路径（禁绝对路径与 `..`）；正文全宽，图居中放块下方，优先 `after` 锚定完整块（`"definition"`/`"mechanism"`/`"steps"`/`"fields"`/`"tables:0"`），长要点各配图再用 `"mechanism:0"`；仅难懂且无原图时绘 `aux_figures`（`caption` 须含 `"非原图"`）。
+- **配图与反冗余硬规则**：结合 `!FIG: (WxH)` 与审阅图筛选，纯文字页不截图；所有 `file` 必须为工作区相对路径（禁绝对路径与 `..`）；正文全宽，图居中放块下方，优先 `after` 锚定完整块（`"definition"`/`"mechanism"`/`"steps"`/`"fields"`/`"tables:0"`），长要点各配图再用 `"mechanism:0"`；仅难懂且无原图时使用 `aux_figures[].svg_spec` 内联矢量图（免传 `file`，`caption` 须含 `"非原图"`），**严禁把正文段落塞进辅助图复述、严禁画 `compare_table` 代替原生 HTML `tables`，优先 `flow`/`architecture`/`timeline` 且节点只放简短角色/动作/协议标签（节点过胖会触发 `[WARN]`）**。
 
 ## 5. 自检与精简回执
 ```bash

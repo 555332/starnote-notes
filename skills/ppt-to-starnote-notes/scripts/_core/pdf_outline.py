@@ -489,7 +489,7 @@ def render_html_to_pdf_via_browser(
     doc.set_metadata({
         "title": header_title,
         "author": author,
-        "subject": "StarNote 精选复习笔记（重点高亮 · 教练合一 · 原生书签大纲）",
+        "subject": "course ppt v5 StarNote 复习笔记（MathML · 内联 SVG · 原生分层书签）",
     })
     doc.xref_set_key(doc.pdf_catalog(), "PageMode", "/UseOutlines")
     try:

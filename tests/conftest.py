@@ -20,10 +20,11 @@ from pptx.dml.color import RGBColor
 from pptx.util import Inches, Pt
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-V45_SKILL_DIR = PLUGIN_ROOT / "skills" / "ppt-to-starnote-notes"
-V45_SCRIPTS_DIR = V45_SKILL_DIR / "scripts"
-V50_SKILL_DIR = PLUGIN_ROOT / "skills" / "ppt-to-starnote-notes-v5"
-V50_SCRIPTS_DIR = V50_SKILL_DIR / "scripts"
+SKILL_DIR = PLUGIN_ROOT / "skills" / "ppt-to-starnote-notes"
+SCRIPTS_DIR = SKILL_DIR / "scripts"
+# Backward-compatible test aliases
+V45_SKILL_DIR = SKILL_DIR
+V45_SCRIPTS_DIR = SCRIPTS_DIR
 GLOBAL_RULES_DIR = Path.home() / ".gemini" / "config" / "rules"
 
 

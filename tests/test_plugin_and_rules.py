@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import GLOBAL_RULES_DIR, PLUGIN_ROOT, V45_SKILL_DIR, V50_SKILL_DIR
+from conftest import GLOBAL_RULES_DIR, PLUGIN_ROOT, SKILL_DIR
 
 # Official Antigravity plugin.json schema whitelist
 PLUGIN_JSON_WHITELIST = {
@@ -56,8 +56,8 @@ def test_plugin_json_schema_and_fields():
     assert not unknown_keys, f"plugin.json contains non-whitelisted keys: {unknown_keys}"
 
     assert data.get("name") == "starnote-notes"
-    assert isinstance(data.get("displayName"), str) and data["displayName"].strip()
-    assert isinstance(data.get("version"), str) and re.match(r"^\d+\.\d+\.\d+", data["version"])
+    assert data.get("displayName") == "course ppt v5"
+    assert data.get("version") == "5.0.0"
     assert isinstance(data.get("description"), str) and len(data["description"].strip()) >= 20
     assert isinstance(data.get("logo"), str) and (PLUGIN_ROOT / data["logo"]).is_file()
     author = data.get("author")
@@ -81,25 +81,18 @@ def test_logo_svg_valid_xml_and_viewbox():
     assert nums[2] > 0 and nums[3] > 0, f"viewBox width/height must be positive: {nums}"
 
 
-def test_both_skills_exist_with_distinct_frontmatter_names():
-    v45_skill = V45_SKILL_DIR / "SKILL.md"
-    v50_skill = V50_SKILL_DIR / "SKILL.md"
-    assert v45_skill.is_file(), f"Missing v4.5 SKILL.md at {v45_skill}"
-    assert v50_skill.is_file(), f"Missing v5.0 SKILL.md at {v50_skill}"
+def test_single_unified_course_ppt_v5_skill_and_flash_policy():
+    skill_md = SKILL_DIR / "SKILL.md"
+    legacy_v5_dir = PLUGIN_ROOT / "skills" / "ppt-to-starnote-notes-v5"
+    assert skill_md.is_file(), f"Missing unified SKILL.md at {skill_md}"
+    assert not legacy_v5_dir.exists(), f"Standalone v5 skill directory must be removed: {legacy_v5_dir}"
 
-    fm45, body45 = _parse_frontmatter(v45_skill)
-    fm50, body50 = _parse_frontmatter(v50_skill)
-
-    assert fm45.get("name"), "v4.5 SKILL.md missing frontmatter name"
-    assert fm50.get("name"), "v5.0 SKILL.md missing frontmatter name"
-    assert fm45["name"] != fm50["name"], (
-        f"v4.5 and v5.0 skills must have distinct frontmatter names, both are {fm45['name']!r}"
-    )
-    assert fm45["name"] == "ppt-to-starnote-notes"
-    assert fm50["name"] == "ppt-to-starnote-notes-v5"
-    assert fm45.get("description") and fm50.get("description")
-    assert len(body45.strip()) > 200
-    assert len(body50.strip()) > 200
+    fm, body = _parse_frontmatter(skill_md)
+    assert fm.get("name") == "ppt-to-starnote-notes", f"Frontmatter name must remain 'ppt-to-starnote-notes', got {fm.get('name')!r}"
+    assert fm.get("description")
+    assert body.lstrip().startswith("# course ppt v5"), "SKILL.md H1 heading must be '# course ppt v5'"
+    assert 'Model="flash"' in body, "SKILL.md must preserve Model=\"flash\" shard subagent policy"
+    assert len(body.strip()) > 200
 
 
 def test_starnote_worker_agent_valid():

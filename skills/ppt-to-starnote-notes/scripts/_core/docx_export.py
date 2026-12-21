@@ -422,7 +422,12 @@ def write_docx_notes(
                         cap = str(aimg.get("caption", "非原图") or "").strip()
                         if aimg.get("legend"):
                             cap += f"（{aimg['legend']}）"
-                        body.append(img_para(aimg.get("file", ""), cap))
+                        rel_f = str(aimg.get("file", "") or "").replace("\\", "/").strip()
+                        if not rel_f:
+                            if isinstance(aimg.get("svg_spec"), dict):
+                                body.append(para_xml(f"[内联矢量图（请查阅 PDF/网页版查看高清矢量）] {cap}", color="14532D", size_hp=18))
+                            continue
+                        body.append(img_para(rel_f, cap))
 
                 has_def = bool(kp.get("definition"))
                 if has_def:
@@ -529,6 +534,14 @@ def write_docx_notes(
                             co_lines.append((ln, False, "1F2937"))
                     if co_lines:
                         body.append(card_box(co_lines, bg_hex=bg_h, accent_hex=acc_h))
+                if kp.get("teacher_notes"):
+                    tn_raw = kp["teacher_notes"]
+                    tn_list = [tn_raw] if isinstance(tn_raw, str) else list(tn_raw)
+                    tn_lines = [("讲师备注与课堂提示", True, "0F766E")] + [
+                        (str(x), False, "1F2937") for x in tn_list if str(x or "").strip()
+                    ]
+                    if len(tn_lines) > 1:
+                        body.append(card_box(tn_lines, bg_hex="F0FDFA", accent_hex="0F766E"))
                 for iex_idx, iex in enumerate(kp.get("exercises", []) or [], 1):
                     if isinstance(iex, dict):
                         _append_docx_exercise_card(iex, f"随堂练习 {iex_idx}", "随堂练习", "0284C7", "0369A1")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-HTML/CSS/JS template and single-pass placeholder substitution for ppt-to-starnote-notes v4.5.
+HTML/CSS/JS template and single-pass placeholder substitution for course ppt v5.
 """
 
 from __future__ import annotations
@@ -18,7 +18,17 @@ def substitute_template(template: str, mapping: Dict[str, str]) -> str:
     return pat.sub(lambda m: mapping[m.group(0)], template)
 
 
-STATIC_TEMPLATE_IDS: FrozenSet[str] = frozenset(['backTopBtn', 'chkProgress', 'collapseAllBtn', 'contentRoot', 'coreToggleBtn', 'exitCoreBtn', 'exitQuizBtn', 'expandAllBtn', 'fontDecBtn', 'fontIncBtn', 'lbClose', 'lbImg', 'lbNext', 'lbPrev', 'lbStage', 'lbTitle', 'lbZoomIn', 'lbZoomOut', 'lbZoomReset', 'lightbox', 'menuBtn', 'progressLine', 'quizOnlyBtn', 'resumeCloseBtn', 'resumeGoBtn', 'resumeText', 'resumeToast', 'searchClear', 'searchInput', 'searchResults', 'sidebar', 'sidebarBackdrop', 'sidebarNav', 'themeSeg', 'toggleAllAnsBtn'])
+STATIC_TEMPLATE_IDS: FrozenSet[str] = frozenset([
+    'backTopBtn', 'blindQuizBtn', 'btnExportProgress', 'btnResetFilters', 'chkProgress',
+    'collapseAllBtn', 'contentRoot', 'coreToggleBtn', 'dashCard', 'dashProgFill',
+    'dashStatText', 'dashWrongCount', 'exitCoreBtn', 'exitQuizBtn', 'expandAllBtn',
+    'filterBar', 'fontDecBtn', 'fontIncBtn', 'lbClose', 'lbImg', 'lbNext', 'lbPrev',
+    'lbStage', 'lbTitle', 'lbZoomIn', 'lbZoomOut', 'lbZoomReset', 'lightbox', 'menuBtn',
+    'progressLine', 'quizOnlyBtn', 'resumeCloseBtn', 'resumeGoBtn', 'resumeText',
+    'resumeToast', 'searchClear', 'searchInput', 'searchResults', 'selChapter',
+    'selLevel', 'selOrigin', 'selStatus', 'sidebar', 'sidebarBackdrop', 'sidebarNav',
+    'themeSeg', 'toggleAllAnsBtn',
+])
 
 TEMPLATE_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -492,6 +502,97 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
   .callout-box.callout-warn .callout-head { color: var(--danger-fg); }
   .callout-box.callout-note { background: var(--ex-bg); border-left-color: var(--ex-bd); }
   .callout-box.callout-note .callout-head { color: var(--ex-fg); }
+  .callout-box.callout-teacher { background: #F0FDFA; border-left-color: #0F766E; }
+  .callout-box.callout-teacher .callout-head { color: #0F766E; }
+  html[data-theme="dark"] .callout-box.callout-teacher { background: #0A2422; border-left-color: #2DD4BF; }
+  html[data-theme="dark"] .callout-box.callout-teacher .callout-head { color: #5EEAD4; }
+
+  /* Native MathML Core */
+  math {
+    font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "Times New Roman", serif;
+    font-size: 1.05em;
+    color: inherit;
+  }
+  .math-display-wrap {
+    margin: 8px 0 11px;
+    padding: 8px 12px;
+    background: var(--surface-soft);
+    border-radius: 6px;
+    text-align: center;
+    overflow-x: auto;
+  }
+
+  /* Inline SVG Diagrams */
+  .svg-fig-card {
+    padding: 8px;
+    background: #FFFFFF;
+    border: 1px solid var(--accent-border);
+    border-radius: 10px;
+  }
+  html[data-theme="dark"] .svg-fig-card { background: #F8FAFC; }
+  html[data-theme="dark"] .svg-fig-card .fig-cap { color: #475569; }
+  .sn-svg-diagram { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+
+  /* Interactive Mastery Dashboard, Filter Bar, Self-Grade & Blind Quiz */
+  .dash-card {
+    margin: 8px 10px 4px; padding: 8px 10px;
+    background: var(--surface-soft); border: 1px solid var(--border-soft);
+    border-radius: 8px; font-size: 12px;
+  }
+  .dash-stats { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .dash-wrong { color: var(--danger-fg); font-weight: 700; }
+  .prog-track { height: 6.5px; background: var(--border-soft); border-radius: 99px; overflow: hidden; margin-bottom: 6px; }
+  .prog-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.25s ease; }
+  .dash-export-btn {
+    width: 100%; border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    border-radius: 5px; padding: 3px 6px; font-size: 11.5px; cursor: pointer; font-family: inherit;
+  }
+  .dash-export-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+  .filter-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 8px 10px; margin-bottom: 14px;
+    background: var(--surface-soft); border: 1px solid var(--border-soft); border-radius: 8px;
+  }
+  .filter-sel {
+    padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--surface); color: var(--text); font-size: 12.5px; font-family: inherit; cursor: pointer;
+    max-width: 190px;
+  }
+  .kbd-hint { font-size: 11.5px; color: var(--text-muted); margin-left: auto; white-space: nowrap; }
+
+  .kp-mastery-bar { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+  .btn-kp-state {
+    font-size: 11.5px; padding: 1.5px 8px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-soft); color: var(--text-muted);
+    cursor: pointer; font-family: inherit; white-space: nowrap;
+  }
+  .btn-kp-state.is-mastered { background: #DCFCE7; color: #166534; border-color: #86EFAC; font-weight: 700; }
+  .btn-kp-state.is-review { background: #FEF3C7; color: #92400E; border-color: #FCD34D; font-weight: 700; }
+  html[data-theme="dark"] .btn-kp-state.is-mastered { background: #0F291E; color: #86EFAC; border-color: #166534; }
+  html[data-theme="dark"] .btn-kp-state.is-review { background: #451A03; color: #FCD34D; border-color: #B45309; }
+
+  .q-ctrl-group { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+  .btn-grade {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: inherit;
+  }
+  .btn-grade-ok.is-active { background: #16A34A; color: #FFFFFF; border-color: #16A34A; }
+  .btn-grade-wrong.is-active { background: #DC2626; color: #FFFFFF; border-color: #DC2626; }
+  .question-card.state-wrong { border-color: #FCA5A5; border-left-color: #DC2626; box-shadow: 0 0 0 1px #FCA5A5; }
+  .question-card.state-mastered { border-color: #86EFAC; }
+  .teacher-badge {
+    display: inline-block; font-size: var(--fs-sm); font-weight: 700; padding: 0 6px;
+    border-radius: 4px; margin-right: 5px; background: #CCFBF1; color: #0F766E;
+  }
+  html[data-theme="dark"] .teacher-badge { background: #115E59; color: #5EEAD4; }
+  .ex-teacher-hint { color: #0F766E; }
+  html[data-theme="dark"] .ex-teacher-hint { color: #5EEAD4; }
+
+  body.blind-quiz .answer-panel { display: none; }
+  body.blind-quiz .question-card.is-open .answer-panel { display: block; }
+  .nav-unit.kbd-focus { outline: 2.5px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  .is-filtered-out { display: none !important; }
 
   /* Exercises (Inline, Textbook Refs & Optional Mock) */
   .inline-ex-block { margin-top: 10px; }
@@ -706,23 +807,54 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
     }
   }
 
-  /* ==================== PDF-FIRST STARNOTE PRINT STYLESHEET ==================== */
+  /* ==================== PDF-FIRST STARNOTE PRINT STYLESHEET (FORCE LIGHT) ==================== */
   @page {
     size: A4 portrait;
-    margin: 16mm 14mm;
+    margin: 15mm 14mm 16mm 14mm;
   }
   @media print {
-    html, body {
+    html, html[data-theme="dark"], html[data-theme="sepia"], body {
+      --bg: #FFFFFF !important;
+      --surface: #FFFFFF !important;
+      --surface-soft: #F8FAFC !important;
+      --surface-card: #ECFDF5 !important;
+      --text: #111827 !important;
+      --text-muted: #475569 !important;
+      --border: #CBD5E1 !important;
+      --border-soft: #E2E8F0 !important;
+      --accent: #14532D !important;
+      --accent-dark: #14532D !important;
+      --accent-soft: #DCFCE7 !important;
+      --accent-border: #A7F3D0 !important;
+      --core-bg: #FEF3C7 !important;
+      --core-fg: #92400E !important;
+      --core-bd: #FCD34D !important;
+      --warn-bg: #FFFBEB !important;
+      --warn-bd: #D97706 !important;
+      --warn-fg: #B45309 !important;
+      --danger-bg: #FEF2F2 !important;
+      --danger-bd: #DC2626 !important;
+      --danger-fg: #B91C1C !important;
+      --ex-bg: #EFF6FF !important;
+      --ex-bd: #1D4ED8 !important;
+      --ex-fg: #1E40AF !important;
+      --hl-red-fg: #B91C1C !important;
+      --hl-red-bg: #FEF2F2 !important;
+      --hl-ul-col: #D97706 !important;
+      --measure: 100% !important;
       background: #FFFFFF !important;
       color: #111827 !important;
       font-size: 9.2pt;
       line-height: 1.48;
     }
-    p, li { orphans: 2; widows: 2; }
+    html[data-theme="dark"] img { filter: none !important; }
+    p, li { orphans: 3; widows: 3; }
     .topbar, .progress-line, .sidebar, .sidebar-backdrop, .lightbox,
-    .back-top, .resume-toast, .core-banner, .quiz-banner, .toggle-answer-btn, .no-print {
+    .back-top, .resume-toast, .core-banner, .quiz-banner, .toggle-answer-btn,
+    .filter-bar, .dash-card, .kp-mastery-bar, .q-ctrl-group, .btn-grade, .no-print {
       display: none !important;
     }
+    body.blind-quiz .answer-panel { display: block !important; }
     .print-only { display: table-cell !important; }
     .layout { display: block !important; padding-top: 0 !important; }
     .main-wrap { margin-left: 0 !important; padding: 0 !important; }
@@ -788,7 +920,7 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
       border-bottom: none !important; color: #0F172A !important;
     }
     h3.sub-title { padding-bottom: 2px !important; border-bottom: 1px solid #E2E8F0 !important; color: #14532D !important; }
-    .kp-wrap { margin-bottom: 11px !important; padding-bottom: 8px !important; }
+    .kp-wrap { margin-bottom: 11px !important; padding-bottom: 8px !important; break-inside: auto; page-break-inside: auto; }
     p.body-p { margin: 0 0 4px !important; }
     .kp-block { margin: 5px 0 7px !important; }
     .kp-subhead { font-size: 9.2pt !important; margin: 0 0 3px !important; }
@@ -843,6 +975,12 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
     .ex-box, .callout-box.callout-note { border-left: 3pt solid #1D4ED8 !important; }
     .callout-box.callout-tip { border-left: 3pt solid #14532D !important; }
     .callout-box.callout-exam { border-left: 3pt solid #D97706 !important; }
+    .callout-box.callout-teacher { background: #F0FDFA !important; border-left: 3pt solid #0F766E !important; }
+    .callout-box.callout-teacher .callout-head { color: #0F766E !important; }
+    .teacher-badge { background: #CCFBF1 !important; color: #0F766E !important; font-size: 8.2pt !important; padding: 0.5px 5px !important; }
+    .svg-fig-card { background: #FFFFFF !important; border: 0.8pt solid #A7F3D0 !important; padding: 5px !important; break-inside: avoid; page-break-inside: avoid; }
+    .svg-fig-card svg { max-height: 112mm !important; width: auto !important; max-width: 100% !important; }
+    .math-display-wrap { background: #F8FAFC !important; padding: 5px 8px !important; margin: 4px 0 6px !important; break-inside: avoid; page-break-inside: avoid; }
     .warn-lbl, .callout-head, .ex-title { font-size: 9.2pt !important; margin-bottom: 3px !important; }
     .ex-body { font-size: 9.2pt !important; }
 
@@ -893,7 +1031,8 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
     .hl-red, .hl-underline, th, .badge, .step-num, .aux-tag,
     .ch-syllabus-card, .formula-box, .warn-box, .callout-box, .kp-subhead::before,
     .answer-panel, .question-card, h2.sec-title, .ai-badge, .sup-badge,
-    .rel-ex-bar, .rel-ex-chip, .rel-kp-chip, .q-type, .syl-pg-link, .ex-ref-box, .ex-ref-src {
+    .rel-ex-bar, .rel-ex-chip, .rel-kp-chip, .q-type, .syl-pg-link, .ex-ref-box, .ex-ref-src,
+    .teacher-badge, .callout-teacher, .svg-fig-card, .math-display-wrap {
       -webkit-print-color-adjust: exact !important;
       print-color-adjust: exact !important;
     }
@@ -938,6 +1077,11 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
         <button id="collapseAllBtn" type="button">全折叠</button>
       </div>
     </div>
+    <div class="dash-card no-print" id="dashCard">
+      <div class="dash-stats"><span id="dashStatText">掌握进度 0/0 (0%)</span><span class="dash-wrong" id="dashWrongCount">错题 0</span></div>
+      <div class="prog-track"><div class="prog-fill" id="dashProgFill"></div></div>
+      <button type="button" class="dash-export-btn" id="btnExportProgress">💾 导出学习进度 (JSON)</button>
+    </div>
     <nav class="sidebar-nav" id="sidebarNav">
       <!--__TOC_NAV__-->
     </nav>
@@ -945,6 +1089,26 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
 
   <main class="main-wrap">
     <div class="content-container" id="contentRoot">
+      <div class="filter-bar no-print" id="filterBar">
+        <select id="selChapter" class="filter-sel" aria-label="按章节筛选"><!--__CHAPTER_OPTS__--></select>
+        <select id="selLevel" class="filter-sel" aria-label="按考纲等级筛选">
+          <option value="all">全部考点</option>
+          <option value="core">★ 仅核心重点</option>
+          <option value="exam">考纲考点(含核心)</option>
+        </select>
+        <select id="selOrigin" class="filter-sel" aria-label="按题目来源筛选">
+          <option value="all">全部题源</option>
+          <option value="original">仅【原题】</option>
+          <option value="mock">仅【模拟题】</option>
+        </select>
+        <select id="selStatus" class="filter-sel" aria-label="按掌握状态筛选">
+          <option value="all">全部状态</option>
+          <option value="unmastered">仅未掌握</option>
+          <option value="wrong">仅错题本</option>
+        </select>
+        <button class="btn" id="btnResetFilters" type="button">重置筛选</button>
+        <span class="kbd-hint hide-xs">j/k 跳转 · Space 答案 · m 会了 · w 错题 · / 搜索</span>
+      </div>
       <div class="core-banner no-print">
         <span><!--__CORE_BANNER_TEXT__--></span>
         <button class="btn" id="exitCoreBtn" type="button">恢复全书内容</button>
@@ -990,10 +1154,15 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
   const CHK_KEY = __CHK_KEY_JS__;
   const themes = ["light", "sepia", "dark"];
 
-  let state = { theme: "light", fs: 15.5, coreOnly: false, quizOnly: false, sidebarCollapsed: false, scrollY: 0, lastLabel: "" };
+  let state = {
+    theme: "light", fs: 15.5, coreOnly: false, quizOnly: false, blindQuiz: false,
+    sidebarCollapsed: false, scrollY: 0, lastLabel: "", kp: {}, ex: {}
+  };
   try {
     const saved = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
     if (saved) state = Object.assign(state, saved);
+    if (!state.kp || typeof state.kp !== "object") state.kp = {};
+    if (!state.ex || typeof state.ex !== "object") state.ex = {};
   } catch (e) {}
 
   function saveState() {
@@ -1042,10 +1211,113 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
     if (qb) qb.classList.toggle("active", state.quizOnly);
   }
 
+  function applyBlindQuiz(on) {
+    state.blindQuiz = !!on;
+    document.body.classList.toggle("blind-quiz", state.blindQuiz);
+    const bb = document.getElementById("blindQuizBtn");
+    if (bb) {
+      bb.classList.toggle("active", state.blindQuiz);
+      bb.textContent = state.blindQuiz ? "🎯 盲刷中" : "🎯 盲刷";
+    }
+  }
+
+  function refreshMasteryUI() {
+    const kpBtns = document.querySelectorAll("[data-kp-mastery]");
+    let kpDone = 0;
+    kpBtns.forEach((btn) => {
+      const id = btn.getAttribute("data-kp-mastery");
+      const st = state.kp[id] || "unseen";
+      btn.classList.toggle("is-mastered", st === "mastered");
+      btn.classList.toggle("is-review", st === "review");
+      btn.textContent = st === "mastered" ? "✓ 已掌握" : (st === "review" ? "⚑ 待复习" : "○ 标记掌握");
+      if (st === "mastered") kpDone++;
+    });
+
+    const exCards = document.querySelectorAll(".question-card[data-ex-id]");
+    let exDone = 0, exWrong = 0;
+    exCards.forEach((card) => {
+      const id = card.getAttribute("data-ex-id");
+      const st = state.ex[id] || "unseen";
+      card.classList.toggle("state-mastered", st === "mastered");
+      card.classList.toggle("state-wrong", st === "wrong");
+      card.querySelectorAll("[data-grade-ex]").forEach((b) => {
+        b.classList.toggle("is-active", b.getAttribute("data-state") === st);
+      });
+      if (st === "mastered") exDone++;
+      if (st === "wrong") exWrong++;
+    });
+
+    const total = kpBtns.length + exCards.length;
+    const done = kpDone + exDone;
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    const statEl = document.getElementById("dashStatText");
+    const wrongEl = document.getElementById("dashWrongCount");
+    const barEl = document.getElementById("dashProgFill");
+    if (statEl) statEl.textContent = `掌握进度 ${done}/${total} (${pct}%)`;
+    if (wrongEl) wrongEl.textContent = `错题 ${exWrong}`;
+    if (barEl) barEl.style.width = pct + "%";
+  }
+
+  function applyFilters() {
+    const chVal = (document.getElementById("selChapter") || {}).value || "all";
+    const lvlVal = (document.getElementById("selLevel") || {}).value || "all";
+    const origVal = (document.getElementById("selOrigin") || {}).value || "all";
+    const statusVal = (document.getElementById("selStatus") || {}).value || "all";
+
+    document.querySelectorAll(".chapter-block[data-ch]").forEach((chEl) => {
+      const chMatch = (chVal === "all") || (chEl.getAttribute("data-ch") === chVal);
+      chEl.classList.toggle("is-filtered-out", !chMatch);
+    });
+
+    document.querySelectorAll(".question-card[data-ex-id]").forEach((card) => {
+      const exId = card.getAttribute("data-ex-id");
+      const orig = card.getAttribute("data-origin") || "";
+      const st = state.ex[exId] || "unseen";
+      let show = true;
+      if (origVal !== "all" && orig !== origVal) show = false;
+      if (statusVal === "wrong" && st !== "wrong") show = false;
+      if (statusVal === "unmastered" && st === "mastered") show = false;
+      card.classList.toggle("is-filtered-out", !show);
+    });
+
+    document.querySelectorAll(".kp-wrap[data-kp-id]").forEach((kpEl) => {
+      const kpId = kpEl.getAttribute("data-kp-id");
+      const kpLvl = kpEl.getAttribute("data-exam-level") || "";
+      let show = true;
+      if (lvlVal === "core" && kpLvl !== "core") show = false;
+      if (lvlVal === "exam" && kpLvl !== "core" && kpLvl !== "exam") show = false;
+      if (statusVal === "unmastered" && state.kp[kpId] === "mastered") show = false;
+      if (statusVal === "wrong") {
+        const hasWrongChild = Array.from(kpEl.querySelectorAll(".question-card[data-ex-id]")).some(
+          (c) => state.ex[c.getAttribute("data-ex-id")] === "wrong"
+        );
+        if (!hasWrongChild) show = false;
+      }
+      if (origVal !== "all") {
+        const hasMatchEx = Array.from(kpEl.querySelectorAll(".question-card[data-origin]")).some(
+          (c) => c.getAttribute("data-origin") === origVal
+        );
+        if (!hasMatchEx) show = false;
+      }
+      kpEl.classList.toggle("is-filtered-out", !show);
+    });
+  }
+
+  function resetAllFilters() {
+    ["selChapter", "selLevel", "selOrigin", "selStatus"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = "all";
+    });
+    applyFilters();
+  }
+
   applyTheme(state.theme);
   applyFontSize(state.fs);
   applyCoreOnly(state.coreOnly);
   applyQuizOnly(state.quizOnly);
+  applyBlindQuiz(state.blindQuiz);
+  refreshMasteryUI();
+  applyFilters();
 
   const topbarEl = document.querySelector(".topbar");
   function syncTopbarHeight() {
@@ -1069,8 +1341,48 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
 
   const quizOnlyBtn = document.getElementById("quizOnlyBtn");
   const exitQuizBtn = document.getElementById("exitQuizBtn");
+  const blindQuizBtn = document.getElementById("blindQuizBtn");
   if (quizOnlyBtn) quizOnlyBtn.addEventListener("click", () => { applyQuizOnly(!state.quizOnly); saveState(); });
   if (exitQuizBtn) exitQuizBtn.addEventListener("click", () => { applyQuizOnly(false); saveState(); });
+  if (blindQuizBtn) blindQuizBtn.addEventListener("click", () => { applyBlindQuiz(!state.blindQuiz); saveState(); });
+
+  ["selChapter", "selLevel", "selOrigin", "selStatus"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", applyFilters);
+  });
+  const btnResetFilters = document.getElementById("btnResetFilters");
+  if (btnResetFilters) btnResetFilters.addEventListener("click", resetAllFilters);
+
+  const btnExportProgress = document.getElementById("btnExportProgress");
+  if (btnExportProgress) {
+    btnExportProgress.addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "course_ppt_v5_progress.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    });
+  }
+
+  document.getElementById("contentRoot").addEventListener("click", (e) => {
+    const kpBtn = e.target.closest("[data-kp-mastery]");
+    if (kpBtn) {
+      const id = kpBtn.getAttribute("data-kp-mastery");
+      const cur = state.kp[id] || "unseen";
+      state.kp[id] = cur === "unseen" ? "mastered" : (cur === "mastered" ? "review" : "unseen");
+      saveState(); refreshMasteryUI(); applyFilters();
+      return;
+    }
+    const grBtn = e.target.closest("[data-grade-ex]");
+    if (grBtn) {
+      const id = grBtn.getAttribute("data-grade-ex");
+      const nextSt = grBtn.getAttribute("data-state");
+      state.ex[id] = (state.ex[id] === nextSt) ? "unseen" : nextSt;
+      saveState(); refreshMasteryUI(); applyFilters();
+      return;
+    }
+  });
 
   // Single-question & global answer toggle
   let allAnswersOpen = false;
@@ -1126,6 +1438,7 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
     if (targetEl.offsetParent === null) {
       if (state.coreOnly) applyCoreOnly(false);
       if (state.quizOnly) applyQuizOnly(false);
+      resetAllFilters();
       saveState();
     }
   }
@@ -1426,6 +1739,7 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
   window.addEventListener("mousemove", (e) => { if (!dragging) return; tx = e.clientX - startX; ty = e.clientY - startY; applyTransform(); });
   window.addEventListener("mouseup", () => { if (dragging) { dragging = false; applyTransform(); } });
 
+  let focusIdx = -1;
   document.addEventListener("keydown", (e) => {
     if (lb.classList.contains("open")) {
       if (e.key === "Escape") lb.classList.remove("open");
@@ -1433,12 +1747,63 @@ TEMPLATE_HTML = r"""<!DOCTYPE html>
       else if (e.key === "ArrowRight") showLightbox(curImgIdx + 1);
       return;
     }
-    if ((e.key === "/" && document.activeElement !== searchInput) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) {
+    const tag = ((e.target && e.target.tagName) || "").toLowerCase();
+    const typing = tag === "input" || tag === "textarea" || tag === "select";
+    if ((e.key === "/" && !typing) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) {
       e.preventDefault();
       searchInput.focus();
       searchInput.select();
-    } else if (e.key === "Escape") {
+      return;
+    }
+    if (e.key === "Escape") {
       searchResults.classList.remove("open");
+      if (typing && e.target.blur) e.target.blur();
+      return;
+    }
+    if (typing) return;
+    const units = Array.from(document.querySelectorAll(".nav-unit")).filter(
+      (u) => !u.classList.contains("is-filtered-out") && u.offsetParent !== null
+    );
+    if (!units.length) return;
+    if (e.key === "j" || e.key === "k") {
+      e.preventDefault();
+      units.forEach((u) => u.classList.remove("kbd-focus"));
+      focusIdx = e.key === "j" ? Math.min(units.length - 1, focusIdx + 1) : Math.max(0, focusIdx - 1);
+      const cur = units[focusIdx];
+      cur.classList.add("kbd-focus");
+      cur.scrollIntoView({ behavior: "smooth", block: "center" });
+    } else if (e.key === " " && focusIdx >= 0 && focusIdx < units.length) {
+      const cur = units[focusIdx];
+      if (cur.classList.contains("question-card")) {
+        e.preventDefault();
+        const open = cur.classList.toggle("is-open");
+        const btn = cur.querySelector(".toggle-answer-btn");
+        if (btn) btn.textContent = open ? "收起答案与解析" : "查看参考答案与解析";
+      }
+    } else if (e.key === "m" && focusIdx >= 0 && focusIdx < units.length) {
+      const cur = units[focusIdx];
+      if (cur.classList.contains("question-card")) {
+        const id = cur.getAttribute("data-ex-id");
+        if (id) {
+          state.ex[id] = state.ex[id] === "mastered" ? "unseen" : "mastered";
+          saveState(); refreshMasteryUI(); applyFilters();
+        }
+      } else if (cur.classList.contains("kp-wrap")) {
+        const id = cur.getAttribute("data-kp-id");
+        if (id) {
+          state.kp[id] = state.kp[id] === "mastered" ? "unseen" : "mastered";
+          saveState(); refreshMasteryUI(); applyFilters();
+        }
+      }
+    } else if (e.key === "w" && focusIdx >= 0 && focusIdx < units.length) {
+      const cur = units[focusIdx];
+      if (cur.classList.contains("question-card")) {
+        const id = cur.getAttribute("data-ex-id");
+        if (id) {
+          state.ex[id] = state.ex[id] === "wrong" ? "unseen" : "wrong";
+          saveState(); refreshMasteryUI(); applyFilters();
+        }
+      }
     }
   });
 })();

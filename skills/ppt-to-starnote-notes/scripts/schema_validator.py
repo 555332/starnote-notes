@@ -41,7 +41,13 @@ from _core.rich_text import (  # noqa: E402,F401
     _RE_WHITELIST_HTML_TAG,
     _protect_code_plus_tokens,
     _restore_code_plus_tokens,
+    analyze_emphasis,
     collect_emphasis_stats,
+)
+from _core.svg_diagrams import (  # noqa: E402,F401
+    lint_diagram_spec,
+    render_svg_diagram,
+    validate_diagram_spec,
 )
 from _core.schema_spec import (  # noqa: E402,F401
     BOILERPLATE_WARNING_PATTERNS,
@@ -242,18 +248,39 @@ def _validate_exercise_list(
                         related_kp_refs.append((ectx, x.strip()))
             else:
                 errors.append(f"{ectx}.related_kp 必须为 str 或 list[str]")
+        if "teacher_hint" in ex and ex["teacher_hint"] is not None and not isinstance(ex["teacher_hint"], str):
+            errors.append(f"{ectx}.teacher_hint 必须为 str")
         for f_idx, fig in enumerate(ex.get("figures", []) or []):
+            fctx = f"{ectx}.figures[{f_idx}]"
             if not isinstance(fig, dict):
-                errors.append(f"{ectx}.figures[{f_idx}]: 必须为 dict")
+                errors.append(f"{fctx}: 必须为 dict")
                 continue
+            has_svg = "svg_spec" in fig and fig["svg_spec"] is not None
             raw_f = fig.get("file")
             rel = raw_f.replace("\\", "/").strip() if isinstance(raw_f, str) else ""
-            verify_image_file(workspace, rel, f"{ectx}.figures[{f_idx}]", errors)
-            if rel:
-                if bool(fig.get("is_aux")) or "非原图" in str(fig.get("caption", "")):
-                    used_aux.add(rel)
-                else:
-                    used_originals.add(rel)
+            if has_svg:
+                svg_errs = validate_diagram_spec(fig["svg_spec"])
+                for se in svg_errs:
+                    errors.append(f"{fctx}: {se}")
+                if not svg_errs:
+                    try:
+                        render_svg_diagram(fig["svg_spec"])
+                    except Exception as exc:
+                        errors.append(f"{fctx}: svg_spec 渲染失败 ({exc})")
+                for sw in lint_diagram_spec(fig["svg_spec"]):
+                    warnings.append(f"{fctx}: {sw}")
+                if "非原图" not in str(fig.get("caption", "")):
+                    errors.append(f"{fctx}: 使用 svg_spec 时 caption 必须包含 '非原图'")
+                if rel:
+                    verify_image_file(workspace, rel, fctx, errors)
+                used_aux.add(rel or f"inline_svg:{fctx}")
+            else:
+                verify_image_file(workspace, rel, fctx, errors)
+                if rel:
+                    if bool(fig.get("is_aux")) or "非原图" in str(fig.get("caption", "")):
+                        used_aux.add(rel)
+                    else:
+                        used_originals.add(rel)
     return count
 
 
@@ -441,21 +468,48 @@ def validate_shard(
                     if rel:
                         used_originals.add(rel)
 
+                if "teacher_notes" in kp and kp["teacher_notes"] is not None:
+                    tn = kp["teacher_notes"]
+                    if isinstance(tn, str):
+                        pass
+                    elif isinstance(tn, list):
+                        if any(not isinstance(x, str) for x in tn):
+                            errors.append(f"{k_ctx}.teacher_notes 为 list 时所有元素必须为 str")
+                    else:
+                        errors.append(f"{k_ctx}.teacher_notes 必须为 str 或 list[str]")
+
                 for a_idx, aux in enumerate(kp.get("aux_figures", []) or []):
+                    actx = f"{k_ctx}.aux_figures[{a_idx}]"
                     if not isinstance(aux, dict):
-                        errors.append(f"{k_ctx}.aux_figures[{a_idx}]: 必须为 dict")
+                        errors.append(f"{actx}: 必须为 dict")
                         continue
                     for img_opt in ("after", "anchor", "position", "layout"):
                         if img_opt in aux and aux[img_opt] is not None and not isinstance(aux[img_opt], str):
-                            errors.append(f"{k_ctx}.aux_figures[{a_idx}].{img_opt}: 必须为 str")
+                            errors.append(f"{actx}.{img_opt}: 必须为 str")
+                    has_svg = "svg_spec" in aux and aux["svg_spec"] is not None
                     raw_aux = aux.get("file")
                     rel = raw_aux.replace("\\", "/").strip() if isinstance(raw_aux, str) else ""
-                    verify_image_file(workspace, rel, f"{k_ctx}.aux_figures[{a_idx}]", errors)
+                    if has_svg:
+                        svg_errs = validate_diagram_spec(aux["svg_spec"])
+                        for se in svg_errs:
+                            errors.append(f"{actx}: {se}")
+                        if not svg_errs:
+                            try:
+                                render_svg_diagram(aux["svg_spec"])
+                            except Exception as exc:
+                                errors.append(f"{actx}: svg_spec 渲染失败 ({exc})")
+                        for sw in lint_diagram_spec(aux["svg_spec"]):
+                            warnings.append(f"{actx}: {sw}")
+                        if rel:
+                            verify_image_file(workspace, rel, actx, errors)
+                        used_aux.add(rel or f"inline_svg:{actx}")
+                    else:
+                        verify_image_file(workspace, rel, actx, errors)
+                        if rel:
+                            used_aux.add(rel)
                     cap = str(aux.get("caption", ""))
                     if "非原图" not in cap:
-                        errors.append(f"{k_ctx}.aux_figures[{a_idx}]: caption 必须包含 '非原图' -> {cap}")
-                    if rel:
-                        used_aux.add(rel)
+                        errors.append(f"{actx}: caption 必须包含 '非原图' -> {cap}")
 
                 if "exercises" in kp:
                     exercise_count += _validate_exercise_list(
@@ -633,7 +687,7 @@ def update_build_state(meta_dir: Path, per_ch_status: Dict[int, Dict[str, Any]])
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate chapter JSON shards against ppt-to-starnote-notes v4.5 schema.")
+    parser = argparse.ArgumentParser(description="Validate chapter JSON shards against course ppt v5 schema (100% v4.5 compatible).")
     parser.add_argument("files", nargs="*", help="Specific JSON files to validate.")
     parser.add_argument("--workspace", default=".", help="Workspace root directory.")
     parser.add_argument("--meta-dir", default="", help="Metadata dir (default: <workspace>/.tmp/notes_build).")

@@ -29,8 +29,6 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from _core.docx_export import (  # noqa: E402,F401
-    _docx_footer_xml,
-    _docx_styles_xml,
     _format_exam_suffix,
     verify_docx_file,
     write_docx_notes,
@@ -38,38 +36,27 @@ from _core.docx_export import (  # noqa: E402,F401
 )
 from _core.imaging import find_cjk_font_path, load_pil_font  # noqa: E402
 from _core.pdf_outline import (  # noqa: E402,F401
-    BROWSER_CANDIDATES,
     PAGE_H_PT,
     PAGE_W_PT,
     OutlineNode,
     TocLinkRect,
-    _add_running_headers_and_footers_fitz,
-    _pdf_utf16_hex,
-    _resolve_outline_destinations_fitz,
-    _scan_toc_tokens_fitz,
     find_headless_browser,
     inject_pdf_outlines_and_links,
     render_html_to_pdf_via_browser,
 )
 from _core.rich_text import (  # noqa: E402,F401
     _clean_chapter_title,
-    _protect_code_plus_tokens,
-    _restore_code_plus_tokens,
     format_chapter_heading,
     strip_rich_markup,
 )
 from _core.schema_spec import (  # noqa: E402,F401
     DEFAULT_SIX_DIM_INDEX,
-    DIR_SLIDE_EXACT,
-    DIR_SLIDE_PAT,
-    FORBIDDEN_PATTERNS as FORBIDDEN_TEXT_PATTERNS,
     NON_CHAPTER_JSON_NAMES,
     compact_orig_caption,
     is_dir_or_cover_slide,
 )
 from _core.state_io import (  # noqa: E402,F401
     natural_sort_key,
-    now_iso,
     rel_to_workspace,
     safe_filename,
     safe_workspace_relpath,

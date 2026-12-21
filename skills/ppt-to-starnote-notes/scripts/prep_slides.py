@@ -41,7 +41,6 @@ from _core.imaging import (  # noqa: E402,F401
     cap_image_width,
     find_cjk_font_path,
     image_color_complexity,
-    load_pil_font,
     make_contact_sheets,
     make_strip,
     trim_near_white,
@@ -310,7 +309,35 @@ def rgb_int_to_tuple(color_int: int) -> Tuple[int, int, int]:
     return ((color_int >> 16) & 255, (color_int >> 8) & 255, color_int & 255)
 
 
-def collect_underline_segments(page: Any) -> List[Tuple[float, float, float]]:
+def _save_fast_png_and_sha1(im: Image.Image, out_path: Path) -> str:
+    """Save lossless PNG with fast zlib level=1 (intermediate asset) and return 'sha1:<16hex>' without re-reading disk."""
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", compress_level=1)
+    raw = buf.getvalue()
+    out_path.write_bytes(raw)
+    return "sha1:" + hashlib.sha1(raw).hexdigest()[:16]
+
+
+def _text_blocks_from_dict(text_dict: Dict[str, Any]) -> List[Tuple[float, float, float, float, str, int, int]]:
+    """Derive PyMuPDF 'blocks'-shaped tuples directly from a cached get_text('dict') payload."""
+    out: List[Tuple[float, float, float, float, str, int, int]] = []
+    for idx, blk in enumerate(text_dict.get("blocks", []) or []):
+        if blk.get("type") != 0:
+            continue
+        bb = blk.get("bbox", (0, 0, 0, 0))
+        if len(bb) != 4:
+            continue
+        lines_txt: List[str] = []
+        for ln in blk.get("lines", []) or []:
+            lines_txt.append("".join(sp.get("text", "") for sp in ln.get("spans", []) or []))
+        out.append((float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]), "\n".join(lines_txt), idx, 0))
+    return out
+
+
+def collect_underline_segments(
+    page: Any,
+    drawings: Optional[Sequence[Dict[str, Any]]] = None,
+) -> List[Tuple[float, float, float]]:
     """
     Return list of (x0, x1, y) for horizontal underline strokes and thin filled `"re"` rects,
     including those nested inside compound drawings, excluding header/footer/full-width dividers.
@@ -318,10 +345,11 @@ def collect_underline_segments(page: Any) -> List[Tuple[float, float, float]]:
     segs: List[Tuple[float, float, float]] = []
     pw = max(1.0, float(page.rect.width))
     ph = max(1.0, float(page.rect.height))
-    try:
-        drawings = page.get_drawings()
-    except Exception:
-        return segs
+    if drawings is None:
+        try:
+            drawings = page.get_drawings()
+        except Exception:
+            return segs
 
     def _maybe_add_rect(r: Any) -> None:
         if r is None:
@@ -481,12 +509,15 @@ def _display_bbox_for_page(page: Any, raw_bbox: Any) -> Any:
     if rot != 0:
         try:
             rect = rect * page.rotation_matrix
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             pass
     return rect
 
 
-def _detect_repeated_template_xrefs(doc: Any) -> Set[int]:
+def _detect_repeated_template_xrefs(
+    doc: Any,
+    img_infos_out: Optional[List[List[Dict[str, Any]]]] = None,
+) -> Set[int]:
     """
     Identify template/header/footer/logo/background image xrefs appearing on >=3 pages.
     Constrains by consistent bbox + (small logo/icon OR full background OR edge-band)
@@ -501,6 +532,8 @@ def _detect_repeated_template_xrefs(doc: Any) -> Set[int]:
             infos = pg.get_image_info(xrefs=True)
         except Exception:
             infos = []
+        if img_infos_out is not None:
+            img_infos_out.append(infos)
         for info in infos:
             xref = int(info.get("xref", 0) or 0)
             if xref <= 0:
@@ -574,7 +607,7 @@ def is_meaningful_embedded_image(
         ov_txt = page.get_text("text", clip=clip_rect) or ""
         if len("".join(ov_txt.split())) > 30:
             return None
-    except Exception:
+    except (AttributeError, RuntimeError, TypeError, ValueError):
         pass
     im: Optional[Image.Image] = None
     try:
@@ -615,12 +648,17 @@ def is_meaningful_embedded_image(
     return cap_image_width(trim_near_white(im), max_width_px=1500)
 
 
-def looks_like_vector_diagram_page(page: Any, text_char_count: int) -> bool:
+def looks_like_vector_diagram_page(
+    page: Any,
+    text_char_count: int,
+    drawings: Optional[Sequence[Dict[str, Any]]] = None,
+) -> bool:
     """Heuristic for pages containing genuine vector charts/diagrams (avoiding plain UI text-card slides)."""
-    try:
-        drawings = page.get_drawings()
-    except Exception:
-        return False
+    if drawings is None:
+        try:
+            drawings = page.get_drawings()
+        except Exception:
+            return False
     if len(drawings) < 28:
         return False
     pw = max(1.0, float(page.rect.width))
@@ -684,11 +722,15 @@ def _rect_overlap_ratio(a: Any, b: Any) -> float:
     return (_rect_area(inter) / denom) if denom > 0 else 0.0
 
 
-def _identify_prose_text_rects(page: Any) -> List[Any]:
+def _identify_prose_text_rects(
+    page: Any,
+    text_blocks: Optional[Sequence[Any]] = None,
+) -> List[Any]:
     """Identify body-text prose columns in visual (rotation-aware) coords to exclude from vector clusters."""
     pw = max(1.0, float(page.rect.width))
     prose: List[Any] = []
-    for blk in page.get_text("blocks") or []:
+    blocks = text_blocks if text_blocks is not None else (page.get_text("blocks") or [])
+    for blk in blocks:
         if len(blk) < 7 or blk[6] != 0:
             continue
         r = _display_bbox_for_page(page, (blk[0], blk[1], blk[2], blk[3])) & page.rect
@@ -708,6 +750,8 @@ def cluster_vector_diagrams(
     min_width: float = 80.0,
     min_height: float = 50.0,
     padding: float = 8.0,
+    drawings: Optional[Sequence[Dict[str, Any]]] = None,
+    text_blocks: Optional[Sequence[Any]] = None,
 ) -> List[Any]:
     """Cluster PyMuPDF vector drawings into tight rotation-aware diagram bboxes excluding headers & prose."""
     if fitz is None:
@@ -718,11 +762,13 @@ def cluster_vector_diagrams(
     header_y = ph * 0.11
     footer_y = ph * 0.92
 
-    prose_rects = _identify_prose_text_rects(page)
-    try:
-        drawings = page.get_drawings() or []
-    except Exception:
-        return []
+    blocks = text_blocks if text_blocks is not None else (page.get_text("blocks") or [])
+    prose_rects = _identify_prose_text_rects(page, text_blocks=blocks)
+    if drawings is None:
+        try:
+            drawings = page.get_drawings() or []
+        except Exception:
+            return []
 
     cand_items: List[Tuple[Any, int]] = []
     for d in drawings:
@@ -776,7 +822,7 @@ def cluster_vector_diagrams(
         groups.setdefault(_find(i), []).append(cand_items[i])
 
     label_rects: List[Any] = []
-    for blk in page.get_text("blocks") or []:
+    for blk in blocks:
         if len(blk) < 7 or blk[6] != 0:
             continue
         r = _display_bbox_for_page(page, (blk[0], blk[1], blk[2], blk[3])) & page_rect
@@ -822,9 +868,11 @@ def extract_vector_diagram_crops(
     dpi: int = 180,
     max_width_px: int = 1500,
     exclude_rects: Optional[Sequence[Any]] = None,
+    drawings: Optional[Sequence[Dict[str, Any]]] = None,
+    text_blocks: Optional[Sequence[Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Crop clustered vector diagram regions on a PDF page into tight trimmed PNGs."""
-    regions = cluster_vector_diagrams(page)
+    regions = cluster_vector_diagrams(page, drawings=drawings, text_blocks=text_blocks)
     if exclude_rects:
         regions = [r for r in regions if all(_rect_overlap_ratio(r, er) < 0.25 for er in exclude_rects)]
     if not regions:
@@ -842,13 +890,14 @@ def extract_vector_diagram_crops(
         im = cap_image_width(trim_near_white(im), max_width_px=max_width_px)
         fname = f"{prefix}_vec{idx}.png"
         out_path = out_dir / fname
-        im.save(str(out_path), format="PNG", optimize=True)
+        sha1_sig = _save_fast_png_and_sha1(im, out_path)
         crops.append({
             "file": fname,
             "kind": "pdf_vector_crop",
             "bbox": [round(rect.x0, 1), round(rect.y0, 1), round(rect.x1, 1), round(rect.y1, 1)],
             "width_px": im.width,
             "height_px": im.height,
+            "sha1": sha1_sig,
         })
     return crops
 
@@ -1079,8 +1128,8 @@ def _slide_fig_signatures(slide: Dict[str, Any], workspace: Path) -> Set[str]:
             try:
                 sigs.add("sha1:" + hashlib.sha1(fp.read_bytes()).hexdigest()[:16])
                 continue
-            except Exception:
-                pass
+            except OSError as exc:
+                print(f"[WARN] 读取配图哈希失败 {fig_rel}: {exc}", file=sys.stderr)
         sigs.add(str(fig_rel))
     return sigs
 
@@ -1174,16 +1223,21 @@ def build_compact_shard_text(
             if str(slide.get("speaker_notes") or "").strip():
                 out_lines.append(f"!NOTE: {str(slide['speaker_notes']).strip()}")
             if figs_i:
+                fig_sizes = slide.get("figure_sizes") or {}
                 fig_parts: List[str] = []
                 for fig_rel in figs_i:
+                    sz = fig_sizes.get(fig_rel)
+                    if isinstance(sz, list) and len(sz) == 2 and sz[0] > 0 and sz[1] > 0:
+                        fig_parts.append(f"{fig_rel} ({sz[0]}x{sz[1]})")
+                        continue
                     fp = workspace / fig_rel
                     if fp.exists():
                         try:
                             with Image.open(fp) as im:
                                 fig_parts.append(f"{fig_rel} ({im.width}x{im.height})")
                             continue
-                        except Exception:
-                            pass
+                        except (OSError, ValueError) as exc:
+                            print(f"[WARN] 读取图片尺寸失败 {fig_rel}: {exc}", file=sys.stderr)
                     fig_parts.append(fig_rel)
                 out_lines.append(f"!FIG: {', '.join(fig_parts)}")
             fb_reasons = slide.get("fallback_reasons") or []
@@ -1275,12 +1329,15 @@ def _extract_pdf_with_fitz(
     total_pages = len(doc)
 
     # Pass 1: Identify constrained repeated template xrefs and repeated header/footer text lines
-    repeated_xrefs = _detect_repeated_template_xrefs(doc)
+    cached_img_infos: List[List[Dict[str, Any]]] = []
+    repeated_xrefs = _detect_repeated_template_xrefs(doc, img_infos_out=cached_img_infos)
+    cached_text_dicts: List[Dict[str, Any]] = []
     line_pages: Dict[str, Set[int]] = {}
     for p_idx in range(total_pages):
         pg = doc[p_idx]
         ph = max(1.0, float(pg.rect.height))
         td = pg.get_text("dict")
+        cached_text_dicts.append(td)
         for block in td.get("blocks", []):
             if block.get("type") != 0:
                 continue
@@ -1305,7 +1362,12 @@ def _extract_pdf_with_fitz(
         ph = max(1.0, float(page.rect.height))
         # Scale title font-size threshold proportionally to page height (20pt @ 540pt, 40pt @ 1080pt)
         title_font_thresh = max(18.0, ph * (20.0 / 540.0))
-        underline_segs = collect_underline_segments(page)
+        try:
+            page_drawings: List[Dict[str, Any]] = list(page.get_drawings() or [])
+        except Exception as exc:
+            print(f"[WARN] 读取矢量路径失败 {rel_file} P{p_no}: {exc}", file=sys.stderr)
+            page_drawings = []
+        underline_segs = collect_underline_segments(page, drawings=page_drawings)
 
         lines_out: List[str] = []
         red_spans: List[str] = []
@@ -1314,7 +1376,8 @@ def _extract_pdf_with_fitz(
         body_chars_total = 0
         body_chars_bold = 0
 
-        text_dict = page.get_text("dict")
+        text_dict = cached_text_dicts[p_idx]
+        page_text_blocks = _text_blocks_from_dict(text_dict)
         page_spans: List[Tuple[float, float, float, float]] = []
         for block in text_dict.get("blocks", []):
             if block.get("type") != 0:
@@ -1378,9 +1441,10 @@ def _extract_pdf_with_fitz(
 
         extracted_figs: List[str] = []
         figure_hashes: List[str] = []
+        figure_sizes: Dict[str, List[int]] = {}
         raster_clip_rects: List[Any] = []
         seen_xrefs_on_page: Set[int] = set()
-        img_infos = page.get_image_info(xrefs=True)
+        img_infos = cached_img_infos[p_idx] if p_idx < len(cached_img_infos) else page.get_image_info(xrefs=True)
         fig_seq = 0
         for info in img_infos:
             xref = int(info.get("xref", 0) or 0)
@@ -1395,10 +1459,11 @@ def _extract_pdf_with_fitz(
                 raster_clip_rects.append(disp_r)
             fig_seq += 1
             out_fig = ch_assets_dir / f"{slug}_p{p_no:03d}_fig{fig_seq}.png"
-            cropped_im.save(out_fig, format="PNG", optimize=True)
+            cropped_im.save(out_fig, format="PNG", compress_level=1)
             rel_fig = _rel_to_workspace(out_fig, workspace)
             extracted_figs.append(rel_fig)
             figure_hashes.append(f"xref:{xref}")
+            figure_sizes[rel_fig] = [cropped_im.width, cropped_im.height]
             ch_curated_rel.append(rel_fig)
             rev_entry = (out_fig, f"{rel_fig} ({rel_file} P{p_no} 局部图{fig_seq})")
             review_inputs.append(rev_entry)
@@ -1414,12 +1479,15 @@ def _extract_pdf_with_fitz(
                 prefix=f"{slug}_p{p_no:03d}",
                 dpi=max(144, int(round(scale * 72))),
                 exclude_rects=raster_clip_rects,
+                drawings=page_drawings,
+                text_blocks=page_text_blocks,
             )
             for v_idx, vc in enumerate(vec_crops, 1):
                 out_vec = ch_assets_dir / vc["file"]
                 rel_vec = _rel_to_workspace(out_vec, workspace)
                 extracted_figs.append(rel_vec)
-                figure_hashes.append("sha1:" + hashlib.sha1(out_vec.read_bytes()).hexdigest()[:16])
+                figure_hashes.append(vc["sha1"])
+                figure_sizes[rel_vec] = [int(vc["width_px"]), int(vc["height_px"])]
                 ch_curated_rel.append(rel_vec)
                 rev_entry = (out_vec, f"{rel_vec} ({rel_file} P{p_no} 矢量簇{v_idx})")
                 review_inputs.append(rev_entry)
@@ -1438,7 +1506,9 @@ def _extract_pdf_with_fitz(
         img_size = [0, 0]
 
         need_full_slide = assets_mode == "all"
-        is_vec_page = (not extracted_figs) and looks_like_vector_diagram_page(page, text_char_count)
+        is_vec_page = (not extracted_figs) and looks_like_vector_diagram_page(
+            page, text_char_count, drawings=page_drawings
+        )
         if is_vec_page:
             has_visual = True
             figure_kind = "vector_slide"
@@ -1448,15 +1518,16 @@ def _extract_pdf_with_fitz(
             pil_img = render_page_fitz_pil(page, scale=scale)
             cropped_slide, theme = smart_crop_slide(pil_img)
             out_png = ch_assets_dir / f"{slug}_p{p_no:03d}.png"
-            cropped_slide.save(out_png, format="PNG", optimize=True)
+            slide_sha1 = _save_fast_png_and_sha1(cropped_slide, out_png)
             slide_rel_png = _rel_to_workspace(out_png, workspace)
             img_size = [cropped_slide.width, cropped_slide.height]
+            figure_sizes[slide_rel_png] = img_size
             ch_slides_rel.append(slide_rel_png)
             page_img_lookup[(rel_file, p_no)] = out_png
             page_img_lookup[(pdf_path.name, p_no)] = out_png
             if is_vec_page:
                 extracted_figs.append(slide_rel_png)
-                figure_hashes.append("sha1:" + hashlib.sha1(out_png.read_bytes()).hexdigest()[:16])
+                figure_hashes.append(slide_sha1)
                 ch_curated_rel.append(slide_rel_png)
                 rev_entry = (out_png, f"{slide_rel_png} ({rel_file} P{p_no} 矢量图示页)")
                 review_inputs.append(rev_entry)
@@ -1469,17 +1540,16 @@ def _extract_pdf_with_fitz(
                     page_review_map.setdefault(p_no, []).append(rev_entry)
 
         if extracted_figs and img_size == [0, 0]:
-            try:
-                with Image.open(workspace / extracted_figs[0]) as im0:
-                    img_size = [im0.width, im0.height]
-            except Exception:
-                pass
+            cached_sz = figure_sizes.get(extracted_figs[0])
+            if cached_sz:
+                img_size = list(cached_sz)
 
         pages_data.append({
             "page": p_no,
             "image": extracted_figs[0] if extracted_figs else slide_rel_png,
             "extracted_figures": extracted_figs,
             "figure_hashes": figure_hashes,
+            "figure_sizes": figure_sizes,
             "has_visual_figure": has_visual,
             "figure_kind": figure_kind,
             "theme": theme,
@@ -1521,7 +1591,7 @@ def _extract_pdf_with_qt(
         pil_img = render_page_qt_pil(doc, p_idx, scale=scale)
         cropped, theme = smart_crop_slide(pil_img)
         out_png = ch_assets_dir / f"{slug}_p{p_no:03d}.png"
-        cropped.save(out_png, format="PNG", optimize=True)
+        qt_sha1 = _save_fast_png_and_sha1(cropped, out_png)
         rel_png = _rel_to_workspace(out_png, workspace)
         ch_slides_rel.append(rel_png)
         ch_curated_rel.append(rel_png)
@@ -1535,7 +1605,8 @@ def _extract_pdf_with_qt(
             "page": p_no,
             "image": rel_png,
             "extracted_figures": [rel_png],
-            "figure_hashes": ["sha1:" + hashlib.sha1(out_png.read_bytes()).hexdigest()[:16]],
+            "figure_hashes": [qt_sha1],
+            "figure_sizes": {rel_png: [cropped.width, cropped.height]},
             "has_visual_figure": True,
             "figure_kind": "qt_slide",
             "theme": theme,
@@ -1562,7 +1633,7 @@ def _scan_pptx_meta(pptx_path: Path) -> Tuple[int, str, str]:
             try:
                 if s0.shapes.title and s0.shapes.title.has_text_frame:
                     first_line = s0.shapes.title.text_frame.text.strip()[:80]
-            except Exception:
+            except (AttributeError, KeyError, ValueError):
                 pass
             if not first_line:
                 for sh in s0.shapes:

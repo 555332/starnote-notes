@@ -35,13 +35,6 @@ if _SCRIPT_DIR not in sys.path:
 
 from _core.rich_text import (  # noqa: E402,F401
     _RE_CHAPTER_PREFIX_WARN,
-    _RE_EMPH_BOLD,
-    _RE_EMPH_RED,
-    _RE_EMPH_UL,
-    _RE_WHITELIST_HTML_TAG,
-    _protect_code_plus_tokens,
-    _restore_code_plus_tokens,
-    analyze_emphasis,
     collect_emphasis_stats,
 )
 from _core.svg_diagrams import (  # noqa: E402,F401
@@ -55,7 +48,6 @@ from _core.schema_spec import (  # noqa: E402,F401
     EXERCISE_ORIGIN_TAG_RE,
     FORBIDDEN_PATTERNS,
     KP_BODY_FIELDS,
-    LAZY_FORBIDDEN_PATTERNS,
     MARKDOWN_FORBIDDEN_PATTERNS,
     NON_CHAPTER_JSON_NAMES,
     OPTIONAL_LIST_TOP_KEYS,

@@ -8,6 +8,7 @@ and contact sheet generation (always using `with Image.open(...)`) for ppt-to-st
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -56,13 +57,13 @@ def load_pil_font(size: int = 20, prefer_bold: bool = True) -> ImageFont.ImageFo
     if fp is not None:
         try:
             return ImageFont.truetype(str(fp), max(8, int(size)))
-        except Exception:
+        except (OSError, ValueError):
             pass
     for cand in CROSS_PLATFORM_CJK_FONTS:
         if os.path.exists(cand):
             try:
                 return ImageFont.truetype(cand, max(8, int(size)))
-            except Exception:
+            except (OSError, ValueError):
                 pass
     return ImageFont.load_default()
 
@@ -203,7 +204,27 @@ def make_contact_sheets(
         canvas = Image.new("RGB", (cw, ch), (241, 245, 249))
         draw = ImageDraw.Draw(canvas)
 
-        for i, (img_path, label) in enumerate(chunk):
+        def _load_thumb(entry: Tuple[Path, str]) -> Tuple[Optional[Image.Image], Optional[str]]:
+            img_path, _lbl = entry
+            if not img_path.exists():
+                return None, None
+            try:
+                with Image.open(img_path) as raw:
+                    im = raw.convert("RGB")
+                    sc = min((cell_w - 10) / max(1, im.width), (cell_h - 10) / max(1, im.height))
+                    nw, nh = max(1, int(im.width * sc)), max(1, int(im.height * sc))
+                    return im.resize((nw, nh), Image.Resampling.LANCZOS), None
+            except Exception as exc:
+                return None, str(exc)
+
+        if len(chunk) >= 4:
+            workers = min(6, max(2, os.cpu_count() or 2), len(chunk))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                thumbs = list(pool.map(_load_thumb, chunk))
+        else:
+            thumbs = [_load_thumb(e) for e in chunk]
+
+        for i, ((_img_path, label), (thumb, err_msg)) in enumerate(zip(chunk, thumbs)):
             r, c = divmod(i, cols)
             x0 = pad + c * (cell_w + gap)
             y0 = pad + r * (cell_h + header_h + gap)
@@ -214,16 +235,13 @@ def make_contact_sheets(
                 fill=(255, 255, 255),
                 outline=(148, 163, 184),
             )
-            if img_path.exists():
-                try:
-                    with Image.open(img_path) as raw:
-                        im = raw.convert("RGB")
-                        sc = min((cell_w - 10) / max(1, im.width), (cell_h - 10) / max(1, im.height))
-                        nw, nh = max(1, int(im.width * sc)), max(1, int(im.height * sc))
-                        im = im.resize((nw, nh), Image.Resampling.LANCZOS)
-                        canvas.paste(im, (x0 + (cell_w - nw) // 2, y0 + header_h + (cell_h - nh) // 2))
-                except Exception as exc:
-                    draw.text((x0 + 16, y0 + header_h + 16), f"Load Error: {exc}", fill=(220, 38, 38), font=font)
+            if thumb is not None:
+                canvas.paste(
+                    thumb,
+                    (x0 + (cell_w - thumb.width) // 2, y0 + header_h + (cell_h - thumb.height) // 2),
+                )
+            elif err_msg is not None:
+                draw.text((x0 + 16, y0 + header_h + 16), f"Load Error: {err_msg}", fill=(220, 38, 38), font=font)
 
         target = Path(out_targets_fn(page_idx, total_pages))
         target.parent.mkdir(parents=True, exist_ok=True)

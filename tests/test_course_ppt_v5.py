@@ -379,3 +379,59 @@ def test_course_ppt_v5_e2e_mathml_svg_interactive_quiz_and_print_light(boundary_
                 assert abs(float(dest["to"].x)) <= 2.0, f"Non-zero X on bookmark {title!r}"
     finally:
         doc.close()
+
+
+def test_no_future_warning_and_parallel_export_and_state_warn(tmp_path: Path, capsys) -> None:
+    """Verify zero fitz FutureWarning, deterministic parallel export_web_images, and visible corrupt-state warn."""
+    # 1. Zero FutureWarning when importing core PDF modules in fresh interpreter
+    code = (
+        f"import sys, warnings; sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+        "warnings.simplefilter('error', FutureWarning); "
+        "import prep_slides, doc_compiler, _core.pdf_outline"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Unexpected FutureWarning on import:\n{res.stderr}"
+
+    # 2. Parallel export_web_images deterministic + cache reuse
+    sys.path.insert(0, str(SCRIPTS_DIR))
+    from PIL import Image
+    from _core import web_render
+    from _core import state_io
+
+    ws = tmp_path / "ws"
+    assets = ws / "assets"
+    assets.mkdir(parents=True)
+    rels = []
+    for i in range(6):
+        p = assets / f"fig_{i}.png"
+        Image.new("RGB", (240 + i * 20, 120 + i * 10), (40 * i, 120, 200)).save(p)
+        rels.append(f"assets/fig_{i}.png")
+    chapters = [{"sections": [{"knowledge_points": [{"original_images": [{"file": r} for r in rels]}]}]}]
+
+    meta_single, miss_s = web_render.export_web_images(
+        chapters, ws, None, "web", single_file=True, for_pdf=False
+    )
+    assert miss_s == []
+    assert list(meta_single.keys()) == sorted(rels)
+    assert all(m["src"].startswith("data:image/") and m["w"] >= 240 for m in meta_single.values())
+
+    pdf_res_dir = tmp_path / "pdf_imgs"
+    meta_p1, miss_p1 = web_render.export_web_images(
+        chapters, ws, pdf_res_dir, "pdf_imgs", single_file=False, for_pdf=True
+    )
+    meta_p2, miss_p2 = web_render.export_web_images(
+        chapters, ws, pdf_res_dir, "pdf_imgs", single_file=False, for_pdf=True
+    )
+    assert miss_p1 == [] and miss_p2 == []
+    assert list(meta_p1.keys()) == list(meta_p2.keys()) == sorted(rels)
+    assert all(meta_p1[r]["w"] == meta_p2[r]["w"] and meta_p1[r]["out_file"].exists() for r in rels)
+
+    # 3. Corrupt build_state.json logs visible warning to stderr instead of silent pass
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir()
+    (meta_dir / "build_state.json").write_text("{corrupt json", encoding="utf-8")
+    capsys.readouterr()
+    st = state_io.load_build_state(meta_dir)
+    err = capsys.readouterr().err
+    assert isinstance(st, dict) and "compiled" in st
+    assert "[WARN]" in err

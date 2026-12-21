@@ -505,6 +505,6 @@ def render_html_to_pdf_via_browser(
         try:
             if tmp_f.exists():
                 tmp_f.unlink()
-        except Exception:
+        except OSError:
             pass
     return total_pages, max_depth

@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote
@@ -25,7 +26,6 @@ from PIL import Image
 
 from .rich_text import (
     esc,
-    esc_br,
     format_chapter_heading,
     render_code_with_lab_highlights,
     render_rich_block,
@@ -206,6 +206,7 @@ def export_web_images(
     missing: List[str] = []
     total_bytes = 0
     exported_new = 0
+    fallback_to_jpeg = False
 
     out_img_dir: Optional[Path] = None
     if not single_file:
@@ -213,6 +214,8 @@ def export_web_images(
         out_img_dir = res_dir / "imgs"
         out_img_dir.mkdir(parents=True, exist_ok=True)
 
+    # Pre-resolve tasks deterministically before parallel encoding
+    tasks: List[Tuple[int, str, Path, int, int, bool]] = []
     for idx, (rel_path, is_aux) in enumerate(sorted(needed.items()), 1):
         src_full, path_err = safe_workspace_relpath(workspace, rel_path)
         if path_err or src_full is None or not src_full.exists() or not src_full.is_file():
@@ -231,62 +234,102 @@ def export_web_images(
         else:
             max_w = 1500 if is_aux else 1100
             quality = 85 if is_aux else 80
+        tasks.append((idx, rel_path, src_full, max_w, quality, is_aux))
 
+    has_custom_pdf_opts = bool(
+        for_pdf
+        and (
+            (pdf_img_max_w is not None and pdf_img_max_w > 0)
+            or (pdf_img_quality is not None and pdf_img_quality > 0)
+        )
+    )
+    _SAFE_STEM_RE = re.compile(r"[^0-9a-zA-Z_-]+")
+
+    def _process_one(
+        item: Tuple[int, str, Path, int, int, bool],
+    ) -> Tuple[str, Dict[str, Any], int, int, bool]:
+        idx, rel_path, src_full, max_w, quality, _is_aux = item
         if single_file:
             data, ext, orig_w, orig_h = _encode_image_bytes(src_full, max_w, quality, prefer_webp=use_webp)
             mime = "image/webp" if ext == "webp" else "image/jpeg"
             b64 = base64.b64encode(data).decode("ascii")
-            total_bytes += len(data)
-            exported_new += 1
-            img_meta[rel_path] = {
-                "src": f"data:{mime};base64,{b64}",
-                "raw_rel": rel_path,
-                "w": orig_w,
-                "h": orig_h,
-                "out_file": None,
-            }
-            continue
+            return (
+                rel_path,
+                {
+                    "src": f"data:{mime};base64,{b64}",
+                    "raw_rel": rel_path,
+                    "w": orig_w,
+                    "h": orig_h,
+                    "out_file": None,
+                },
+                len(data),
+                1,
+                use_webp and ext != "webp",
+            )
 
         assert out_img_dir is not None
-        hash_src = (
-            f"{rel_path}|w={max_w}|q={quality}"
-            if (for_pdf and ((pdf_img_max_w is not None and pdf_img_max_w > 0) or (pdf_img_quality is not None and pdf_img_quality > 0)))
-            else rel_path
-        )
+        hash_src = f"{rel_path}|w={max_w}|q={quality}" if has_custom_pdf_opts else rel_path
         short_hash = hashlib.md5(hash_src.encode("utf-8")).hexdigest()[:8]
-        safe_stem = re.sub(r"[^0-9a-zA-Z_-]+", "_", src_full.stem).strip("_")[:28] or f"fig{idx:03d}"
+        safe_stem = _SAFE_STEM_RE.sub("_", src_full.stem).strip("_")[:28] or f"fig{idx:03d}"
         ext = "webp" if use_webp else "jpg"
         out_name = f"{safe_stem}_{short_hash}.{ext}"
         out_full = out_img_dir / out_name
         src_mtime = src_full.stat().st_mtime
 
-        with Image.open(src_full) as im0:
-            orig_w, orig_h = im0.size
-
         is_fresh = out_full.exists() and out_full.stat().st_size > 0 and out_full.stat().st_mtime >= src_mtime
-        if not is_fresh:
+        used_fallback = False
+        is_new = 0
+        if is_fresh:
+            # Header-only read (no full pixel decode) when reusing cached output file
+            with Image.open(src_full) as im0:
+                orig_w, orig_h = im0.size
+        else:
+            # Single open+decode+encode path (eliminates prior double Image.open)
             data, actual_ext, orig_w, orig_h = _encode_image_bytes(src_full, max_w, quality, prefer_webp=use_webp)
             if actual_ext != ext:
-                use_webp = False
+                used_fallback = use_webp
                 ext = actual_ext
                 out_name = f"{safe_stem}_{short_hash}.{ext}"
                 out_full = out_img_dir / out_name
             out_full.write_bytes(data)
-            exported_new += 1
+            is_new = 1
 
-        total_bytes += out_full.stat().st_size
+        fsize = out_full.stat().st_size
         web_src = (
             out_full.resolve().as_uri()
             if for_pdf
             else f"./{quote(res_folder_name, safe='')}/imgs/{quote(out_name, safe='')}"
         )
-        img_meta[rel_path] = {
-            "src": web_src,
-            "raw_rel": f"{res_folder_name}/imgs/{out_name}",
-            "w": orig_w,
-            "h": orig_h,
-            "out_file": out_full,
-        }
+        return (
+            rel_path,
+            {
+                "src": web_src,
+                "raw_rel": f"{res_folder_name}/imgs/{out_name}",
+                "w": orig_w,
+                "h": orig_h,
+                "out_file": out_full,
+            },
+            fsize,
+            is_new,
+            used_fallback,
+        )
+
+    if len(tasks) >= 4:
+        workers = min(8, max(2, os.cpu_count() or 2), len(tasks))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_process_one, tasks))
+    else:
+        results = [_process_one(t) for t in tasks]
+
+    for rel_path, meta, fsize, is_new, used_fallback in results:
+        img_meta[rel_path] = meta
+        total_bytes += fsize
+        exported_new += is_new
+        if used_fallback:
+            fallback_to_jpeg = True
+
+    if fallback_to_jpeg:
+        use_webp = False
 
     mode_lbl = "PDF-IMG" if for_pdf else ("WEB-SINGLE" if single_file else "WEB-IMG")
     fmt_lbl = "WEBP" if use_webp else "JPEG"

@@ -24,7 +24,7 @@ def setup_win32_utf8_stdio() -> None:
             try:
                 if hasattr(stream, "reconfigure"):
                     stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
+            except (AttributeError, OSError, ValueError):
                 pass
 
 
@@ -144,8 +144,8 @@ def load_build_state(meta_dir: Path) -> Dict[str, Any]:
                 loaded.setdefault("validation", {})
                 loaded.setdefault("compiled", {})
                 return loaded
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"[WARN] 读取 build_state.json 失败，已重置默认状态: {exc}", file=sys.stderr)
     return {"updated_at": now_iso(), "prep": {}, "validation": {}, "compiled": {}}
 
 

@@ -72,7 +72,7 @@ def _configure_fonts() -> Optional[Set[int]]:
         for entry in font_manager.fontManager.ttflist:
             if entry.name not in installed_by_name:
                 installed_by_name[entry.name] = entry.fname
-    except Exception:
+    except (OSError, ValueError, RuntimeError):
         pass
 
     avail_sans = [f for f in _CJK_FONT_CANDIDATES if f in installed_by_name]

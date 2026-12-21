@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -132,8 +133,8 @@ def _save_picture_shape(
                 im.convert("RGB").save(buf, format="PNG")
                 blob = buf.getvalue()
                 ext = "png"
-    except Exception:
-        pass
+    except (OSError, ValueError) as exc:
+        print(f"[WARN] pptx_native 图片转换回退失败，保留原字节: {exc}", file=sys.stderr)
 
     if width_px and height_px and (width_px < 40 and height_px < 40):
         return None
@@ -189,14 +190,14 @@ def extract_pptx(
                 title_el = slide.shapes.title._element
                 if slide.shapes.title.has_text_frame:
                     title_text = slide.shapes.title.text_frame.text.strip()
-        except Exception:
+        except (AttributeError, KeyError, ValueError):
             pass
 
         speaker_notes = ""
         try:
             if slide.has_notes_slide and slide.notes_slide and slide.notes_slide.notes_text_frame:
                 speaker_notes = slide.notes_slide.notes_text_frame.text.strip()
-        except Exception:
+        except (AttributeError, KeyError, ValueError):
             pass
 
         paragraphs: List[Dict[str, Any]] = []

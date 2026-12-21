@@ -58,11 +58,11 @@ python "<SKILL_DIR>/scripts/prep_slides.py" --workspace . [--chapters 1-4] [--as
 ```
 `.pptx` 默认走原生 `python-pptx` 无损抽取（产出 `!NOTE:`/`!RED:`/`!UL:`/`!BOLD:`/`!TABLE`/`!FIG:`/`!FALLBACK:`）；`.pdf` 自动执行旋转感知裁图 + **矢量图区域聚类紧裁切（`pdf_vector_crop`）**；生成 `.tmp/notes_build/shards/manifest.json`、紧凑文本 `shards/chXXa.txt` 及自适应 3×3 JPEG 审阅图 `review_sheets/chXXa_sheet_NN.jpg`。
 
-### 阶段 2：子智能体分片隔离整理（并发 ≤ 2）
+### 阶段 2：子智能体分片隔离整理（并发 ≤ 4）
 - **单分片且 ≤ 30 页**：可由主会话直接内联写 `.tmp/notes_build/chapters/<shard_id>.json`。
 - **≥ 2 分片或 > 40 页（强制隔离）**：
   - **主会话禁令**：**严禁**读取 `raw_slides/*.json`、全量 `shards/*.txt` 或批量查看 `review_sheets/*`；主会话**只读** `.tmp/notes_build/shards/manifest.json`。
-  - **派发 Worker**：并发 **≤ 2** 调 `invoke_subagent`（1 分片 1 Worker），**必须**传 `TypeName="self"` 且 **`Model="flash"`**（1× 原价、沿用 Flash 模型，严禁 `define_subagent` 与 `Model="pro"`）。要求 Worker 仅读 `<SKILL_DIR>/references/WORKER_PROMPT_SPEC.md` + 自身 1 份 `text_file` + 自身 `review_sheets`（+ 对应大纲片段），写出 `.tmp/notes_build/chapters/<shard_id>.json`，运行 `python "<SKILL_DIR>/scripts/schema_validator.py" --workspace . --no-state "<json_path>"`，**仅返回精简回执**。
+  - **派发 Worker**：并发 **≤ 4**（默认推荐 3–4 路；若遇平台限流则降回 2）调 `invoke_subagent`（1 分片 1 Worker），**必须**传 `TypeName="self"` 且 **`Model="flash"`**（1× 原价、沿用 Flash 模型，严禁 `define_subagent` 与 `Model="pro"`）。要求 Worker 仅读 `<SKILL_DIR>/references/WORKER_PROMPT_SPEC.md` + 自身 1 份 `text_file` + 自身 `review_sheets`（+ 对应大纲片段），写出 `.tmp/notes_build/chapters/<shard_id>.json`，运行 `python "<SKILL_DIR>/scripts/schema_validator.py" --workspace . --no-state "<json_path>"`，**仅返回精简回执**。
 
 ### 阶段 3：辅助图巡检（按需）
 优先使用声明式 `aux_figures[].svg_spec`（校验阶段自动检测节点过胖与 `compare_table` 滥用并输出 `[WARN]`）；仅当仍有历史 Matplotlib PNG 辅助图时，用 `plot_style.make_check_sheet()` 生成 `.tmp/notes_build/aux_audit_01.png` 核查。

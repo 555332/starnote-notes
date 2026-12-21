@@ -8,7 +8,7 @@
 
 1. **子智能体分片隔离（最大降本点）**：
    - `prep_slides.py` 自动按 `--shard-max-pdfs 4 --shard-max-pages 60` 将大章拆片（单份 PDF 超过 `--shard-max-pages` 时也会自动按页段拆片），在 `shards/manifest.json` 注册每个分片的 `shards/<shard_id>.txt` 与 `review_sheets/<shard_id>_sheet_*.jpg`；仅有 `.ppt`/`.pptx` 时支持 `--auto-convert-ppt` 自动转 PDF。
-   - **主会话绝不读取 `raw_slides/*.json`、全量分片文本或大批量审阅图**：仅读 `shards/manifest.json` 调度并发 `<= 2` 的 Worker；每个 Worker 仅消费自己的 1 份紧凑文本 + 自己的审阅拼图，跑完 `--no-state` 校验后仅返回 5 行回执。
+   - **主会话绝不读取 `raw_slides/*.json`、全量分片文本或大批量审阅图**：仅读 `shards/manifest.json` 调度并发 `<= 4`（遇限流降回 `2`）的 Worker；每个 Worker 仅消费自己的 1 份紧凑文本 + 自己的审阅拼图，跑完 `--no-state` 校验后仅返回 5 行回执。
 2. **紧凑分片文本与动画折页**：
    - `shards/chXXa.txt` 自动将同份 PDF 中“去除页码噪点后前页非空行是后页真子集、图片内容哈希/xref 为子集且不丢失 `!RED:`/`!UL:` 强调线索（同时保护单行章节分隔页）”的动画展开页折叠为 `[Pxx] (动画展开，完整见Pyy)`，仅保留去重后的 `!RED:`、`!UL:`、`!BOLD:` 与 `!FIG: path (WxH)`，体积较带缩进 `raw_slides/*.json` 降低 65–80%。
 3. **自适应 3×3 JPEG 审阅拼图**：

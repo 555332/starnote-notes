@@ -34,7 +34,7 @@
   "terms": [], "formulas": [], "comparisons": [], "uncertainties": []
 }
 ```
-注：`chapter_title` 仅填纯标题（禁带`"第X章"`前缀）；`terms`/`formulas`/`comparisons`/`uncertainties` 默认 `[]`；`kp.code` 必须为**单个 `dict` 或 `str`**（严禁写成 `list`）；开启每节/每章模拟题时，每小节在 `sec.exercises` 配 2–3 道多题型模拟题，每章末在 `mock_exercises` 汇集原题与全题型模拟题并可设 `exercises_title` 写明原题/模拟题数量（纯讲义模式下 `mock_exercises` 置 `[]`）。
+注：`chapter_title` 仅填纯标题（禁带`"第X章"`前缀）；`terms`/`formulas`/`comparisons`/`uncertainties` 默认 `[]`；**知识与代码必须紧邻衔接（严禁把多个概念/文件的代码拼成一整块堆到知识点末尾）**——支持 3 种就地衔接写法：① `mechanism` 元素写对象 `{"title": "要点名", "text": "大白话讲解", "code": {"title": "文件名", "code": "...", "notes": "..."}}`；② `steps` 元素直接附 `"code"` 字段；③ `kp.code` 写 `list[dict]` 并用 `"after": "mechanism:0"` / `"steps:1"` 精确锚定（或用有序 `kp.blocks` 自由穿插 `text`/`code`/`table`/`image`）；开启每节/每章模拟题时，每小节在 `sec.exercises` 配 2–3 道多题型模拟题，每章末在 `mock_exercises` 汇集原题与全题型模拟题并可设 `exercises_title` 写明原题/模拟题数量（纯讲义模式下 `mock_exercises` 置 `[]`）。
 
 ## 3. 大白话傻瓜式讲解、认知闭环与高亮
 - **大白话讲解（默认风格）**：告别学术黑话，每个新概念先用 1 句生活类比说清“像什么、解决什么痛点”，再自然挂上标准考试术语；理论与实验/代码融合，核心代码拆段加逐行大白话中文注释，并点出“漏写/写错会报啥错”（辅助性重复样板如大量 getter/setter 用简明文字说明结构即可，禁写`略。`）。

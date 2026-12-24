@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Native .pptx ingestion via python-pptx for StarNote (v4.6 / course ppt v5).
+Native .pptx ingestion via python-pptx for StarNote (course ppt v6).
 
 Extracts directly from OOXML without PDF layout heuristics:
 - Speaker notes (teacher hints, exam clues, oral answers!) -> `!NOTE:`

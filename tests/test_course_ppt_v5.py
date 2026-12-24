@@ -1,4 +1,4 @@
-"""Unified flagship regression & integration tests for course ppt v5."""
+"""Unified flagship regression & integration tests for course ppt v6 (legacy v5 filename preserved)."""
 
 from __future__ import annotations
 
@@ -358,7 +358,7 @@ def test_course_ppt_v5_e2e_mathml_svg_interactive_quiz_and_print_light(boundary_
         "localStorage", 'html[data-theme="dark"], html[data-theme="sepia"]',
         'body.blind-quiz .answer-panel',
     ):
-        assert token in html_text, f"Missing v5 interactive/print feature token: {token}"
+        assert token in html_text, f"Missing v6 interactive/print feature token: {token}"
 
     # Verify embedded JS syntax via node --check
     m_js = re.search(r"<script>(.*?)</script>", html_text, re.S)

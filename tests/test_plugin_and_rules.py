@@ -56,8 +56,8 @@ def test_plugin_json_schema_and_fields():
     assert not unknown_keys, f"plugin.json contains non-whitelisted keys: {unknown_keys}"
 
     assert data.get("name") == "starnote-notes"
-    assert data.get("displayName") == "course ppt v5"
-    assert data.get("version") == "5.0.0"
+    assert data.get("displayName") == "course ppt v6"
+    assert data.get("version") == "6.0.0"
     assert isinstance(data.get("description"), str) and len(data["description"].strip()) >= 20
     assert isinstance(data.get("logo"), str) and (PLUGIN_ROOT / data["logo"]).is_file()
     author = data.get("author")
@@ -90,7 +90,7 @@ def test_single_unified_course_ppt_v5_skill_and_flash_policy():
     fm, body = _parse_frontmatter(skill_md)
     assert fm.get("name") == "ppt-to-starnote-notes", f"Frontmatter name must remain 'ppt-to-starnote-notes', got {fm.get('name')!r}"
     assert fm.get("description")
-    assert body.lstrip().startswith("# course ppt v5"), "SKILL.md H1 heading must be '# course ppt v5'"
+    assert body.lstrip().startswith("# course ppt v6"), "SKILL.md H1 heading must be '# course ppt v6'"
     assert 'Model="flash"' in body, "SKILL.md must preserve Model=\"flash\" shard subagent policy"
     assert len(body.strip()) > 200
 

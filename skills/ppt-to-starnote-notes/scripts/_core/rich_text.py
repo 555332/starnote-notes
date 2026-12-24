@@ -1,107 +1,60 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-Single source of truth for course ppt v5 rich text:
-- 100% offline LaTeX -> MathML Core recursive-descent compiler ($...$, $$...$$)
-- Atomic inline lexer isolating math, <code>...</code>, and whitelisted HTML tags
-  BEFORE emphasis parsing (zero collisions)
-- Recursive non-interleaving emphasis parser (++underline++, **bold**, ==red==)
-- Code/operator/increment protection (C++, ++obj.val, ptr->cnt++, ++i++, a==b, 2**3)
-- Structured block renderer (Chinese lists + standalone $$...$$ display math blocks)
-- Accurate emphasis statistics & chapter-heading formatting
+r"""Single source of truth for course ppt v6 rich text:
+- Offline LaTeX -> MathML Core compiler ($...$, $$...$$) with \frac12 shorthand, \not combos, exact \text{...} spaces.
+- Atomic inline lexer isolating math, <code>...</code>, and whitelisted HTML tags BEFORE emphasis parsing.
+- Unified recursive non-interleaving emphasis engine (++ul++, **bold**, ==red==) protecting C/C++/Python operators.
+- Fast-path + LRU memoization for dual PDF+Web rendering.
 """
 
 from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 import html
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
-
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _MATHML_NS = "http://www.w3.org/1998/Math/MathML"
+_INLINE_SPECIAL = ("*", "+", "=", "$", "<", "\\", "\n")
 
+_RE_EMPH_RED = re.compile(r"(?<!=)==(?!\s|=)((?:(?!==)[^\n])+?)(?<!\s)==(?!(?:=(?!=)))")
+_RE_EMPH_UL = re.compile(r"(?<!\+)\+\+(?!\s|\+)((?:(?!\+\+)[^\n])+?)(?<!\s)\+\+(?!\+(?!\+))")
+_RE_EMPH_BOLD = re.compile(r"(?<!\*)\*\*(?!\s|\*)((?:(?!\*\*)[^\n])+?)(?<!\s)\*\*(?!\*(?!\*))")
+_RE_WHITELIST_HTML_TAG = re.compile(r"</?(?:span(?:\s+class=(?:\"[^\"]*\"|'[^']*'))?|strong|em|b|i|u|sub|sup|code|br\s*/?)>", re.I)
+_SAFE_INLINE_HTML_RE = re.compile(r"<(/?(?:span(?:\s+class=(?:\"(?:hl-red|hl-underline)\"|'(?:hl-red|hl-underline)'))?|strong|em|u|sub|sup))>", re.I)
+_CODE_HTML_RE = re.compile(r"<code>(.*?)</code>", re.I | re.S)
 
-# --- Emphasis & Whitelisted HTML Patterns ---
-
-_RE_EMPH_RED = re.compile(r"(?<!=)==(?!\s)((?:(?!==)[^\n])+?)(?<!\s)==(?!=)")
-_RE_EMPH_UL = re.compile(r"(?<!\+)\+\+(?!\s|\+)((?:(?!\+\+)[^\n])+?)(?<!\s)\+\+(?!\+)")
-_RE_EMPH_BOLD = re.compile(r"(?<!\*)\*\*(?!\s)((?:(?!\*\*)[^\n])+?)(?<!\s)\*\*(?!\*)")
-
-# Whitelist-only inline HTML tags (never strips `x < 10 且 y > 5` or `vector<int>`)
-_RE_WHITELIST_HTML_TAG = re.compile(
-    r"</?(?:span(?:\s+class=(?:\"[^\"]*\"|'[^']*'))?|strong|em|b|i|u|sub|sup|code|br\s*/?)>",
-    re.IGNORECASE,
-)
-
-# Whitelisted inline HTML tags matched on RAW text by the atomic inline tokenizer
-_SAFE_INLINE_HTML_RE = re.compile(
-    r"<(/?(?:span(?:\s+class=(?:\"(?:hl-red|hl-underline)\"|'(?:hl-red|hl-underline)'))?|strong|em|u|sub|sup))>",
-    re.IGNORECASE,
-)
-_CODE_HTML_RE = re.compile(r"<code>(.*?)</code>", re.IGNORECASE | re.DOTALL)
-
-# --- Code / Operator / Increment Protection Patterns ---
-
-_RE_CODE_LANG_PLUS = re.compile(
-    r"(?<![A-Za-z0-9_])(?:dev-c|vc|clang|notepad|c|g)\+\+(?!\+)",
-    re.IGNORECASE,
-)
-
-# Unambiguous member/pointer/subscript lvalue increment expressions:
-# e.g. `++obj.val`, `++ptr->cnt`, `++arr[0]`, `ptr->cnt++`, `obj.val++`, `arr[i]++`, `++obj.val++`
+_RE_CODE_LANG_PLUS = re.compile(r"(?<![A-Za-z0-9_])(?:dev-c|vc|clang|notepad|c|g)\+\+(?!\+)", re.I)
 _LVAL_CHAIN = r"[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|->|-&gt;|&gt;|::)[A-Za-z_][A-Za-z0-9_]*|\[[^\]\n]*\])+"
-_RE_MEMBER_INC_BOTH = re.compile(rf"(?<!\+)\+\+{_LVAL_CHAIN}\+\+(?!\+)")
-_RE_MEMBER_INC_PREFIX = re.compile(
-    rf"(?<![A-Za-z0-9_+])\+\+{_LVAL_CHAIN}(?=\s|$|[，。、；：！？,.;:!?）)\]》」<*+\-/=]|\"|'|&quot;|&#x27;|&lt;|&gt;)"
+_BOUND_AFTER = r"(?=\s|$|[，。、；：！？,.;:!?）)\]》」<*+\-/=]|\"|'|&quot;|&#x27;|&lt;|&gt;)"
+_INC_BOUND_AFTER = r"(?=\s|$|[，。、；：！？,.;:!?）)\]》」<+\-/]|\"|'|&quot;|&#x27;|&lt;|&gt;)"
+_RE_PROTECT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(rf"(?<!\+)\+\+{_LVAL_CHAIN}\+\+(?!\+)"),
+    re.compile(rf"(?<![A-Za-z0-9_+])\+\+{_LVAL_CHAIN}{_BOUND_AFTER}"),
+    re.compile(rf"(?<![A-Za-z0-9_+]){_LVAL_CHAIN}\+\+(?!\+){_BOUND_AFTER}"),
+    re.compile(rf"(?<![A-Za-z0-9_+*=])\+\+[a-z][a-z0-9]?\+\+(?!\+){_INC_BOUND_AFTER}"),
+    re.compile(r"(?<!=)(?<=[A-Za-z0-9_)\]])==(?=[A-Za-z0-9_(\-'\"!~]|&quot;|&#x27;)(?!=)"),
+    re.compile(r"(?<!\*)(?<=[0-9)\]])\*\*(?=[0-9(\-])(?!\*)"),
+    re.compile(r"(?<!\*)(?<=[A-Za-z0-9_)\]])\*\*(?=[A-Za-z0-9_(\-])(?!\*)(?![A-Za-z0-9_]+\*\*(?!\*))"),
 )
-_RE_MEMBER_INC_POSTFIX = re.compile(
-    rf"(?<![A-Za-z0-9_+]){_LVAL_CHAIN}\+\+(?!\+)(?=\s|$|[，。、；：！？,.;:!?）)\]》」<*+\-/=]|\"|'|&quot;|&#x27;|&lt;|&gt;)"
-)
-
-# Double-flanked short variable increment: `++i++`, `++x++`, `++p++` (1-2 lowercase chars)
-_RE_DOUBLE_SHORT_INC = re.compile(
-    r"(?<![A-Za-z0-9_+])\+\+[a-z][a-z0-9]?\+\+(?!\+)(?=\s|$|[，。、；：！？,.;:!?）)\]》」<*+\-/=]|\"|'|&quot;|&#x27;|&lt;|&gt;)"
-)
-
-# Binary equality without spaces: `a==b`, `x==0`, `s=="ok"`, `arr[0]==1`, `a==-1`
-_RE_BINARY_EQ = re.compile(
-    r"(?<!=)(?<=[A-Za-z0-9_)\]])==(?=[A-Za-z0-9_(\-'\"!~]|&quot;|&#x27;)(?!=)"
-)
-
-# Exponentiation without spaces: `2**3`, `(n+1)**2`, `x**2`, `a**b`, `2**(-n)`
-_RE_EXP_DIGIT = re.compile(r"(?<!\*)(?<=[0-9)\]])\*\*(?=[0-9(\-])(?!\*)")
-_RE_EXP_IDENT = re.compile(
-    r"(?<!\*)(?<=[A-Za-z0-9_)\]])\*\*(?=[A-Za-z0-9_(\-])(?!\*)(?![A-Za-z0-9_]+\*\*(?!\*))"
-)
-
 _RE_PLUS_PAIR = re.compile(r"(?<!\+)\+\+(?!\+)")
 _RE_POSTFIX_IDENT = re.compile(r"(?<![A-Za-z0-9_+])([A-Za-z_][A-Za-z0-9_]*)$")
 _RE_POSTFIX_AFTER = re.compile(r"^(?:\s|$|[，。、；：！？,.;:!?）)\]》」<*]|\"|'|&quot;|&#x27;|&lt;|&gt;)")
 _RE_PREFIX_AFTER = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\s|$|[，。、；：！？,.;:!?）)\]》」<*]|\"|'|&quot;|&#x27;|&lt;|&gt;)")
+_RE_PATH_OR_EXT = re.compile(r"\.(?:bat|sh|cmd|ps1|xml|html?|css|js|ts|jsx|tsx|java|jsp|py|json|properties|ya?ml|ini|conf|cfg|sql|md|txt|csv|pdf|png|jpe?g|svg|webp|jar|war|class|exe|dll|so|log)$", re.I)
 _RE_UPPER_ACRONYM = re.compile(r"[A-Z]{2,}")
-_RE_INC_PAIR_SEP = re.compile(r"^\s*(?:与|和|及|跟|或|vs\.?|/|、|,|，)\s*$", re.IGNORECASE)
-
-_RE_CHAPTER_PREFIX = re.compile(
-    r"^\s*(?:第\s*[0-9一二三四五六七八九十百零两]+\s*章|Chapter\s*\d+)\s*[:：\-—·.\s]*",
-    re.IGNORECASE,
-)
-_RE_CHAPTER_PREFIX_WARN = re.compile(
-    r"^\s*(?:第\s*[0-9一二三四五六七八九十百零两]+\s*章|Chapter\s*\d+)\b",
-    re.IGNORECASE,
-)
-
-_RE_CODE_LAB_RED = re.compile(r"\[\[RED\]\](.*?)\[\[/RED\]\]", re.DOTALL)
-
-# Block list patterns (with Chinese `1、第一点` without required space, `(一)`, `①-⑳`, `一、`)
+_RE_INC_PAIR_SEP = re.compile(r"^\s*(?:与|和|及|跟|或|vs\.?|/|、|,|，)\s*$", re.I)
+_RE_CHAPTER_PREFIX = re.compile(r"^\s*(?:第\s*[0-9一二三四五六七八九十百零两]+\s*章|Chapter\s*\d+)\s*[:：\-—·.\s]*", re.I)
+_RE_CHAPTER_PREFIX_WARN = re.compile(r"^\s*(?:第\s*[0-9一二三四五六七八九十百零两]+\s*章|Chapter\s*\d+)\b", re.I)
+_RE_CODE_LAB_RED = re.compile(r"\[\[RED\]\](.*?)\[\[/RED\]\]", re.S)
 _RE_BLOCK_BULLET = re.compile(r"^\s*(?:[-•·]|(?<!\*)\*(?!\*))\s+(.+)$")
 _RE_BLOCK_NUM = re.compile(r"^\s*(\d+)(?:\.\s+|、\s*)(.+)$")
-_RE_BLOCK_SUBNUM = re.compile(
-    r"^\s*([（(](?:\d+|[一二三四五六七八九十]+)[)）]|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳])\s*(.+)$"
-)
+_RE_BLOCK_SUBNUM = re.compile(r"^\s*([（(](?:\d+|[一二三四五六七八九十]+)[)）]|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳])\s*(.+)$")
 _RE_BLOCK_CN_NUM = re.compile(r"^\s*([一二三四五六七八九十]+、)\s*(.+)$")
+_RE_WS = re.compile(r"\s+")
 
 
 def esc(text: Any) -> str:
@@ -113,193 +66,108 @@ def esc(text: Any) -> str:
 # ---------------------------------------------------------------------------
 
 _GREEK_LOWER: Dict[str, str] = {
-    "alpha": "\u03b1", "beta": "\u03b2", "gamma": "\u03b3", "delta": "\u03b4",
-    "epsilon": "\u03f5", "varepsilon": "\u03b5", "zeta": "\u03b6", "eta": "\u03b7",
-    "theta": "\u03b8", "vartheta": "\u03d1", "iota": "\u03b9", "kappa": "\u03ba",
-    "lambda": "\u03bb", "mu": "\u03bc", "nu": "\u03bd", "xi": "\u03be",
-    "omicron": "\u03bf", "pi": "\u03c0", "varpi": "\u03d6", "rho": "\u03c1",
-    "varrho": "\u03f1", "sigma": "\u03c3", "varsigma": "\u03c2", "tau": "\u03c4",
-    "upsilon": "\u03c5", "phi": "\u03d5", "varphi": "\u03c6", "chi": "\u03c7",
-    "psi": "\u03c8", "omega": "\u03c9",
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ϵ", "varepsilon": "ε",
+    "zeta": "ζ", "eta": "η", "theta": "θ", "vartheta": "ϑ", "iota": "ι", "kappa": "κ",
+    "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "omicron": "ο", "pi": "π", "varpi": "ϖ",
+    "rho": "ρ", "varrho": "ϱ", "sigma": "σ", "varsigma": "ς", "tau": "τ", "upsilon": "υ",
+    "phi": "ϕ", "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
 }
-
 _GREEK_UPPER: Dict[str, str] = {
-    "Gamma": "\u0393", "Delta": "\u0394", "Theta": "\u0398", "Lambda": "\u039b",
-    "Xi": "\u039e", "Pi": "\u03a0", "Sigma": "\u03a3", "Upsilon": "\u03a5",
-    "Phi": "\u03a6", "Psi": "\u03a8", "Omega": "\u03a9",
+    "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ",
+    "Pi": "Π", "Sigma": "Σ", "Upsilon": "Υ", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
 }
-
 _SYMBOLS_MO: Dict[str, str] = {
-    "le": "\u2264", "leq": "\u2264", "leqslant": "\u2264",
-    "ge": "\u2265", "geq": "\u2265", "geqslant": "\u2265",
-    "ne": "\u2260", "neq": "\u2260",
-    "approx": "\u2248", "equiv": "\u2261", "sim": "\u223c", "simeq": "\u2243",
-    "cong": "\u2245", "propto": "\u221d", "ll": "\u226a", "gg": "\u226b",
-    "prec": "\u227a", "succ": "\u227b", "preceq": "\u2aaf", "succeq": "\u2ab0",
-    "mid": "\u2223", "parallel": "\u2225", "perp": "\u22a5",
-    "pm": "\u00b1", "mp": "\u2213", "times": "\u00d7", "cdot": "\u22c5",
-    "div": "\u00f7", "ast": "\u2217", "star": "\u22c6", "circ": "\u2218",
-    "bullet": "\u2022", "oplus": "\u2295", "ominus": "\u2296", "otimes": "\u2297",
-    "odot": "\u2299", "dagger": "\u2020", "ddagger": "\u2021",
-    "in": "\u2208", "notin": "\u2209", "ni": "\u220b",
-    "subset": "\u2282", "subseteq": "\u2286", "supset": "\u2283", "supseteq": "\u2287",
-    "cup": "\u222a", "cap": "\u2229", "setminus": "\u2216",
-    "forall": "\u2200", "exists": "\u2203", "nexists": "\u2204",
-    "neg": "\u00ac", "lnot": "\u00ac", "land": "\u2227", "wedge": "\u2227",
-    "lor": "\u2228", "vee": "\u2228", "top": "\u22a4", "bot": "\u22a5",
-    "vdash": "\u22a2", "models": "\u22a8", "therefore": "\u2234", "because": "\u2235",
-    "to": "\u2192", "rightarrow": "\u2192", "longrightarrow": "\u27f6",
-    "leftarrow": "\u2190", "longleftarrow": "\u27f5",
-    "leftrightarrow": "\u2194", "longleftrightarrow": "\u27f7",
-    "Rightarrow": "\u21d2", "Longrightarrow": "\u27f9",
-    "Leftarrow": "\u21d0", "Longleftarrow": "\u27f8",
-    "Leftrightarrow": "\u21d4", "Longleftrightarrow": "\u27fa", "iff": "\u21d4",
-    "mapsto": "\u21a6", "uparrow": "\u2191", "downarrow": "\u2193",
-    "nearrow": "\u2197", "searrow": "\u2198",
-    "dots": "\u2026", "ldots": "\u2026", "cdots": "\u22ef",
-    "vdots": "\u22ee", "ddots": "\u22f1", "colon": ":",
-    "langle": "\u27e8", "rangle": "\u27e9",
-    "lfloor": "\u230a", "rfloor": "\u230b", "lceil": "\u2308", "rceil": "\u2309",
-    "vert": "|", "Vert": "\u2016", "backslash": "\\",
-    "lbrace": "{", "rbrace": "}",
+    "le": "≤", "leq": "≤", "leqslant": "≤", "ge": "≥", "geq": "≥", "geqslant": "≥",
+    "ne": "≠", "neq": "≠", "approx": "≈", "equiv": "≡", "sim": "∼", "simeq": "≃",
+    "cong": "≅", "propto": "∝", "ll": "≪", "gg": "≫", "prec": "≺", "succ": "≻",
+    "preceq": "⪯", "succeq": "⪰", "mid": "∣", "parallel": "∥", "perp": "⊥",
+    "pm": "±", "mp": "∓", "times": "×", "cdot": "⋅", "div": "÷", "ast": "∗", "star": "⋆",
+    "circ": "∘", "bullet": "•", "oplus": "⊕", "ominus": "⊖", "otimes": "⊗", "odot": "⊙",
+    "dagger": "†", "ddagger": "‡", "in": "∈", "notin": "∉", "ni": "∋",
+    "subset": "⊂", "subseteq": "⊆", "supset": "⊃", "supseteq": "⊇", "cup": "∪", "cap": "∩",
+    "setminus": "∖", "forall": "∀", "exists": "∃", "nexists": "∄", "neg": "¬", "lnot": "¬",
+    "land": "∧", "wedge": "∧", "lor": "∨", "vee": "∨", "top": "⊤", "bot": "⊥",
+    "vdash": "⊢", "models": "⊨", "therefore": "∴", "because": "∵",
+    "to": "→", "rightarrow": "→", "longrightarrow": "⟶", "leftarrow": "←", "longleftarrow": "⟵",
+    "leftrightarrow": "↔", "longleftrightarrow": "⟷", "Rightarrow": "⇒", "Longrightarrow": "⟹",
+    "Leftarrow": "⇐", "Longleftarrow": "⟸", "Leftrightarrow": "⇔", "Longleftrightarrow": "⟺", "iff": "⇔",
+    "mapsto": "↦", "uparrow": "↑", "downarrow": "↓", "nearrow": "↗", "searrow": "↘",
+    "dots": "…", "ldots": "…", "cdots": "⋯", "vdots": "⋮", "ddots": "⋱", "colon": ":",
+    "langle": "⟨", "rangle": "⟩", "lfloor": "⌊", "rfloor": "⌋", "lceil": "⌈", "rceil": "⌉",
+    "vert": "|", "Vert": "‖", "backslash": "\\", "lbrace": "{", "rbrace": "}",
 }
-
+_NOT_COMBO: Dict[str, str] = {
+    "=": "≠", "<": "≮", ">": "≯", r"\le": "≰", r"\leq": "≰", r"\ge": "≱", r"\geq": "≱",
+    r"\in": "∉", r"\subset": "⊄", r"\subseteq": "⊈", r"\supset": "⊅", r"\supseteq": "⊉",
+    r"\equiv": "≢", r"\sim": "≁", r"\approx": "≉", r"\cong": "≇",
+}
 _SYMBOLS_MI: Dict[str, str] = {
-    "infty": "\u221e", "partial": "\u2202", "nabla": "\u2207",
-    "emptyset": "\u2205", "varnothing": "\u2205",
-    "aleph": "\u2135", "hbar": "\u210f", "ell": "\u2113",
-    "Re": "\u211c", "Im": "\u2111", "wp": "\u2118",
-    "angle": "\u2220", "triangle": "\u25b3", "square": "\u25a1", "degree": "\u00b0",
+    "infty": "∞", "partial": "∂", "nabla": "∇", "emptyset": "∅", "varnothing": "∅",
+    "aleph": "ℵ", "hbar": "ℏ", "ell": "ℓ", "Re": "ℜ", "Im": "ℑ", "wp": "℘",
+    "angle": "∠", "triangle": "△", "square": "□", "degree": "°",
 }
-
 _BIG_OPS: Dict[str, str] = {
-    "sum": "\u2211", "prod": "\u220f", "coprod": "\u2210",
-    "int": "\u222b", "iint": "\u222c", "iiint": "\u222d", "oint": "\u222e",
-    "bigcup": "\u22c3", "bigcap": "\u22c2", "bigoplus": "\u2a01",
-    "bigotimes": "\u2a02", "bigvee": "\u22c1", "bigwedge": "\u22c0",
+    "sum": "∑", "prod": "∏", "coprod": "∐", "int": "∫", "iint": "∬", "iiint": "∭", "oint": "∮",
+    "bigcup": "⋃", "bigcap": "⋂", "bigoplus": "⨁", "bigotimes": "⨂", "bigvee": "⋁", "bigwedge": "⋀",
 }
-
-_LIMIT_FUNCS = frozenset({
-    "lim", "limsup", "liminf", "max", "min", "sup", "inf", "argmax", "argmin",
-})
-
+_LIMIT_FUNCS = frozenset({"lim", "limsup", "liminf", "max", "min", "sup", "inf", "argmax", "argmin"})
 _TEXT_FUNCS = frozenset({
-    "sin", "cos", "tan", "cot", "sec", "csc",
-    "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh",
-    "log", "ln", "lg", "exp", "det", "dim", "gcd", "lcm", "hom",
-    "ker", "deg", "Pr", "mod", "bmod", "rank", "tr", "diag", "sgn",
+    "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh",
+    "log", "ln", "lg", "exp", "det", "dim", "gcd", "lcm", "hom", "ker", "deg", "Pr", "mod", "bmod", "rank", "tr", "diag", "sgn",
 })
-
 _ACCENTS: Dict[str, Tuple[str, str]] = {
-    "hat": ("mover", "\u02c6"),
-    "widehat": ("mover", "\u02c6"),
-    "bar": ("mover", "\u00af"),
-    "overline": ("mover", "\u00af"),
-    "underline": ("munder", "_"),
-    "vec": ("mover", "\u2192"),
-    "tilde": ("mover", "\u02dc"),
-    "widetilde": ("mover", "\u02dc"),
-    "dot": ("mover", "\u02d9"),
-    "ddot": ("mover", "\u00a8"),
+    "hat": ("mover", "ˆ"), "widehat": ("mover", "ˆ"), "bar": ("mover", "¯"), "overline": ("mover", "¯"),
+    "underline": ("munder", "_"), "vec": ("mover", "→"), "tilde": ("mover", "˜"), "widetilde": ("mover", "˜"),
+    "dot": ("mover", "˙"), "ddot": ("mover", "¨"),
 }
-
-_SPACES: Dict[str, str] = {
-    ",": "0.17em",
-    ";": "0.28em",
-    ":": "0.22em",
-    "!": "-0.17em",
-    " ": "0.25em",
-    "quad": "1em",
-    "qquad": "2em",
-}
-
-_BLACKBOARD_MAP: Dict[str, str] = {
-    "C": "\u2102", "H": "\u210d", "N": "\u2115", "P": "\u2119",
-    "Q": "\u211a", "R": "\u211d", "Z": "\u2124", "E": "\U0001d53c",
-    "F": "\U0001d53d", "K": "\U0001d542",
-}
-
+_SPACES: Dict[str, str] = {",": "0.17em", ";": "0.28em", ":": "0.22em", "!": "-0.17em", " ": "0.25em", "quad": "1em", "qquad": "2em"}
+_BLACKBOARD_MAP: Dict[str, str] = {"C": "ℂ", "H": "ℍ", "N": "ℕ", "P": "ℙ", "Q": "ℚ", "R": "ℝ", "Z": "ℤ", "E": "𝔼", "F": "𝔽", "K": "𝕂"}
+_VARIANT_CMDS: Dict[str, str] = {"mathrm": "normal", "operatorname": "normal", "mathbb": "double-struck", "mathcal": "script", "mathsf": "sans-serif", "mathtt": "monospace"}
 _ENV_FENCES: Dict[str, Tuple[str, str]] = {
-    "pmatrix": ("(", ")"),
-    "bmatrix": ("[", "]"),
-    "Bmatrix": ("{", "}"),
-    "vmatrix": ("|", "|"),
-    "Vmatrix": ("\u2016", "\u2016"),
-    "cases": ("{", ""),
-    "matrix": ("", ""),
-    "smallmatrix": ("", ""),
-    "aligned": ("", ""),
-    "align": ("", ""),
-    "align*": ("", ""),
-    "array": ("", ""),
+    "pmatrix": ("(", ")"), "bmatrix": ("[", "]"), "Bmatrix": ("{", "}"), "vmatrix": ("|", "|"),
+    "Vmatrix": ("‖", "‖"), "cases": ("{", ""), "matrix": ("", ""), "smallmatrix": ("", ""),
+    "aligned": ("", ""), "align": ("", ""), "align*": ("", ""), "array": ("", ""),
 }
-
-_MATH_TOK_RE = re.compile(
-    r"""
-      (?P<ws>\s+)
-    | (?P<cmd>\\(?:[A-Za-z]+|[^A-Za-z\s]))
-    | (?P<num>\d+(?:\.\d+)?)
-    | (?P<sym>[A-Za-z])
-    | (?P<op>[^\s\\A-Za-z0-9])
-    """,
-    re.VERBOSE,
-)
+# Allow `\ ` (escaped space) in `cmd` so `_SPACES[" "]` is reachable.
+_MATH_TOK_RE = re.compile(r"(?P<ws>\s+)|(?P<cmd>\\(?:[A-Za-z]+|[^\r\nA-Za-z]))|(?P<num>\d+(?:\.\d+)?)|(?P<sym>[A-Za-z])|(?P<op>[^\s\\A-Za-z0-9])")
 
 
 @dataclass
 class _MTok:
     kind: str
     val: str
+    start: int
+    end: int
 
 
 def _lex_latex(src: str) -> List[_MTok]:
-    toks: List[_MTok] = []
-    for m in _MATH_TOK_RE.finditer(src):
-        if m.lastgroup == "ws":
-            continue
-        toks.append(_MTok(m.lastgroup or "op", m.group(0)))
-    return toks
+    return [_MTok(m.lastgroup or "op", m.group(0), m.start(), m.end()) for m in _MATH_TOK_RE.finditer(src) if m.lastgroup != "ws"]
 
 
 class _LatexParser:
-    def __init__(self, tokens: List[_MTok], display: bool = False) -> None:
-        self.toks = tokens
-        self.pos = 0
-        self.n = len(tokens)
-        self.display = display
+    def __init__(self, src: str, tokens: List[_MTok], display: bool = False) -> None:
+        self.src, self.toks, self.pos, self.n, self.display = src, tokens, 0, len(tokens), display
 
-    def peek(self, offset: int = 0) -> Optional[_MTok]:
-        idx = self.pos + offset
-        return self.toks[idx] if 0 <= idx < self.n else None
+    def peek(self, off: int = 0) -> Optional[_MTok]:
+        i = self.pos + off
+        return self.toks[i] if 0 <= i < self.n else None
 
     def pop(self) -> Optional[_MTok]:
-        if self.pos < self.n:
-            t = self.toks[self.pos]
-            self.pos += 1
-            return t
-        return None
+        if self.pos >= self.n:
+            return None
+        t = self.toks[self.pos]
+        self.pos += 1
+        return t
 
     def parse_sequence(self, stop_vals: Tuple[str, ...] = ()) -> str:
         items: List[str] = []
-        while self.pos < self.n:
-            t = self.peek()
-            assert t is not None
-            if t.val in stop_vals:
-                break
-            if t.kind == "cmd" and t.val in (r"\end", r"\right"):
-                break
-            node = self.parse_scripted()
-            if node:
+        while (t := self.peek()) is not None and t.val not in stop_vals and not (t.kind == "cmd" and t.val in (r"\end", r"\right")):
+            if node := self.parse_scripted():
                 items.append(node)
-        if not items:
-            return "<mrow></mrow>"
-        if len(items) == 1:
-            return items[0]
-        return f"<mrow>{''.join(items)}</mrow>"
+        return "<mrow></mrow>" if not items else (items[0] if len(items) == 1 else f"<mrow>{''.join(items)}</mrow>")
 
     def parse_group_arg(self) -> str:
-        t = self.peek()
-        if t is None:
+        if (t := self.peek()) is None:
             return "<mrow></mrow>"
         if t.val == "{":
             self.pop()
@@ -307,50 +175,38 @@ class _LatexParser:
             if self.peek() and self.peek().val == "}":
                 self.pop()
             return inner
+        if t.kind == "num" and len(t.val) > 1:
+            ch, t.val, t.start = t.val[0], t.val[1:], t.start + 1
+            return f"<mn>{esc(ch)}</mn>"
         return self.parse_atom()
 
     def parse_raw_braced_text(self) -> str:
-        t = self.peek()
-        if t is None:
+        """Preserve exact internal whitespace (e.g. \\text{if } x > 0) by slicing original source."""
+        if (t := self.peek()) is None:
             return ""
         if t.val != "{":
-            tok = self.pop()
-            return tok.val if tok else ""
-        self.pop()
-        depth = 1
-        parts: List[str] = []
+            return tok.val if (tok := self.pop()) else ""
+        open_tok = self.pop()
+        assert open_tok is not None
+        depth, end_pos = 1, open_tok.end
         while self.pos < self.n and depth > 0:
             cur = self.pop()
             assert cur is not None
             if cur.val == "{":
                 depth += 1
-                parts.append("{")
             elif cur.val == "}":
                 depth -= 1
-                if depth > 0:
-                    parts.append("}")
-            elif cur.kind == "cmd" and cur.val in (r"\_", r"\%", r"\&", r"\$", r"\#", r"\{", r"\}"):
-                parts.append(cur.val[1:])
-            elif cur.kind == "cmd" and cur.val == r"\ ":
-                parts.append(" ")
-            else:
-                parts.append(cur.val)
-        return "".join(parts)
+                if depth == 0:
+                    end_pos = cur.start
+                    break
+            end_pos = cur.end
+        return re.sub(r"\\([_%&$#{} ])", r"\1", self.src[open_tok.end : end_pos])
 
     def parse_scripted(self) -> str:
         t0 = self.peek()
-        is_limit_base = False
-        if t0 and t0.kind == "cmd":
-            cname = t0.val[1:]
-            if cname in _BIG_OPS or cname in _LIMIT_FUNCS:
-                is_limit_base = True
-        base = self.parse_atom()
-        sub: Optional[str] = None
-        sup: Optional[str] = None
-        while self.pos < self.n:
-            nxt = self.peek()
-            if nxt is None:
-                break
+        is_lim = bool(t0 and t0.kind == "cmd" and (t0.val[1:] in _BIG_OPS or t0.val[1:] in _LIMIT_FUNCS))
+        base, sub, sup = self.parse_atom(), None, None
+        while (nxt := self.peek()) is not None:
             if nxt.val == "_":
                 self.pop()
                 sub = self.parse_group_arg()
@@ -361,112 +217,81 @@ class _LatexParser:
                 primes = []
                 while self.peek() and self.peek().val == "'":
                     self.pop()
-                    primes.append("\u2032")
-                p_node = f"<mo>{''.join(primes)}</mo>"
-                sup = f"<mrow>{sup}{p_node}</mrow>" if sup else p_node
+                    primes.append("′")
+                pn = f"<mo>{''.join(primes)}</mo>"
+                sup = f"<mrow>{sup}{pn}</mrow>" if sup else pn
             else:
                 break
-
         if sub is None and sup is None:
             return base
-        use_underover = is_limit_base and (self.display or (t0 is not None and t0.val[1:] in _LIMIT_FUNCS))
+        uo = is_lim and (self.display or (t0 is not None and t0.val[1:] in _LIMIT_FUNCS))
         if sub is not None and sup is not None:
-            tag = "munderover" if use_underover else "msubsup"
+            tag = "munderover" if uo else "msubsup"
             return f"<{tag}>{base}{sub}{sup}</{tag}>"
         if sub is not None:
-            tag = "munder" if use_underover else "msub"
-            return f"<{tag}>{base}{sub}</{tag}>"
-        tag = "mover" if use_underover else "msup"
-        return f"<{tag}>{base}{sup}</{tag}>"
+            return f"<{'munder' if uo else 'msub'}>{base}{sub}</{'munder' if uo else 'msub'}>"
+        return f"<{'mover' if uo else 'msup'}>{base}{sup}</{'mover' if uo else 'msup'}>"
 
     def parse_atom(self) -> str:
         t = self.pop()
-        if t is None:
+        if t is None or t.val == "}":
             return ""
         if t.val == "{":
             inner = self.parse_sequence(stop_vals=("}",))
             if self.peek() and self.peek().val == "}":
                 self.pop()
             return inner
-        if t.val == "}":
-            return ""
         if t.kind == "num":
             return f"<mn>{esc(t.val)}</mn>"
         if t.kind == "sym":
             return f"<mi>{esc(t.val)}</mi>"
         if t.kind == "op":
-            if t.val == "-":
-                return "<mo>\u2212</mo>"
-            return f"<mo>{esc(t.val)}</mo>"
-
+            return "<mo>−</mo>" if t.val == "-" else f"<mo>{esc(t.val)}</mo>"
         cmd = t.val[1:]
+        if cmd == "not":
+            if (nxt := self.peek()) and nxt.val in _NOT_COMBO:
+                self.pop()
+                return f"<mo>{_NOT_COMBO[nxt.val]}</mo>"
+            return "<mo>¬</mo>"
         if cmd in ("frac", "dfrac", "tfrac", "cfrac"):
-            num = self.parse_group_arg()
-            den = self.parse_group_arg()
-            return f"<mfrac>{num}{den}</mfrac>"
+            return f"<mfrac>{self.parse_group_arg()}{self.parse_group_arg()}</mfrac>"
         if cmd == "binom":
-            n_arg = self.parse_group_arg()
-            k_arg = self.parse_group_arg()
-            return f'<mrow><mo stretchy="true">(</mo><mfrac linethickness="0">{n_arg}{k_arg}</mfrac><mo stretchy="true">)</mo></mrow>'
+            return f'<mrow><mo stretchy="true">(</mo><mfrac linethickness="0">{self.parse_group_arg()}{self.parse_group_arg()}</mfrac><mo stretchy="true">)</mo></mrow>'
         if cmd == "sqrt":
             if self.peek() and self.peek().val == "[":
                 self.pop()
                 idx_node = self.parse_sequence(stop_vals=("]",))
                 if self.peek() and self.peek().val == "]":
                     self.pop()
-                rad = self.parse_group_arg()
-                return f"<mroot>{rad}{idx_node}</mroot>"
-            rad = self.parse_group_arg()
-            return f"<msqrt>{rad}</msqrt>"
+                return f"<mroot>{self.parse_group_arg()}{idx_node}</mroot>"
+            return f"<msqrt>{self.parse_group_arg()}</msqrt>"
         if cmd in _ACCENTS:
             tag, glyph = _ACCENTS[cmd]
-            arg = self.parse_group_arg()
-            return f'<{tag} accent="true">{arg}<mo>{glyph}</mo></{tag}>'
+            return f'<{tag} accent="true">{self.parse_group_arg()}<mo>{glyph}</mo></{tag}>'
         if cmd in ("text", "textrm", "textbf", "textit", "mbox"):
-            raw = self.parse_raw_braced_text()
-            if cmd == "textbf":
-                return f'<mtext mathvariant="bold">{esc(raw)}</mtext>'
-            return f"<mtext>{esc(raw)}</mtext>"
-        if cmd in ("mathrm", "operatorname"):
-            raw = self.parse_raw_braced_text()
-            return f'<mi mathvariant="normal">{esc(raw)}</mi>'
-        if cmd in ("mathbf", "boldsymbol", "bm"):
-            arg = self.parse_group_arg()
-            return f'<mstyle mathvariant="bold">{arg}</mstyle>'
-        if cmd == "mathit":
-            arg = self.parse_group_arg()
-            return f'<mstyle mathvariant="italic">{arg}</mstyle>'
-        if cmd == "mathbb":
-            raw = self.parse_raw_braced_text()
-            mapped = "".join(_BLACKBOARD_MAP.get(ch, ch) for ch in raw)
-            return f'<mi mathvariant="double-struck">{esc(mapped)}</mi>'
-        if cmd == "mathcal":
-            raw = self.parse_raw_braced_text()
-            return f'<mi mathvariant="script">{esc(raw)}</mi>'
-        if cmd in ("mathsf", "mathtt"):
-            raw = self.parse_raw_braced_text()
-            mv = "sans-serif" if cmd == "mathsf" else "monospace"
-            return f'<mi mathvariant="{mv}">{esc(raw)}</mi>'
+            safe = esc(self.parse_raw_braced_text())
+            if safe.startswith(" "):
+                safe = "&#xA0;" + safe[1:]
+            if safe.endswith(" "):
+                safe = safe[:-1] + "&#xA0;"
+            return f'<mtext{" mathvariant=\"bold\"" if cmd == "textbf" else ""}>{safe}</mtext>'
+        if cmd in _VARIANT_CMDS:
+            txt = self.parse_raw_braced_text()
+            if cmd == "mathbb":
+                txt = "".join(_BLACKBOARD_MAP.get(ch, ch) for ch in txt)
+            return f'<mi mathvariant="{_VARIANT_CMDS[cmd]}">{esc(txt)}</mi>'
+        if cmd in ("mathbf", "boldsymbol", "bm", "mathit"):
+            return f'<mstyle mathvariant="{"italic" if cmd == "mathit" else "bold"}">{self.parse_group_arg()}</mstyle>'
         if cmd == "pmod":
-            arg = self.parse_group_arg()
-            return f'<mrow><mspace width="0.4em"/><mo>(</mo><mi mathvariant="normal">mod</mi><mspace width="0.22em"/>{arg}<mo>)</mo></mrow>'
+            return f'<mrow><mspace width="0.4em"/><mo>(</mo><mi mathvariant="normal">mod</mi><mspace width="0.22em"/>{self.parse_group_arg()}<mo>)</mo></mrow>'
         if cmd == "left":
-            l_delim = self._parse_fence()
-            inner = self.parse_sequence()
-            r_delim = ""
+            l_d, inner, r_d = self._parse_fence(), self.parse_sequence(), ""
             if self.peek() and self.peek().val == r"\right":
                 self.pop()
-                r_delim = self._parse_fence()
-            parts = []
-            if l_delim:
-                parts.append(f'<mo stretchy="true">{esc(l_delim)}</mo>')
-            parts.append(inner)
-            if r_delim:
-                parts.append(f'<mo stretchy="true">{esc(r_delim)}</mo>')
-            return f"<mrow>{''.join(parts)}</mrow>"
+                r_d = self._parse_fence()
+            return f'<mrow>{f"<mo stretchy=\"true\">{esc(l_d)}</mo>" if l_d else ""}{inner}{f"<mo stretchy=\"true\">{esc(r_d)}</mo>" if r_d else ""}</mrow>'
         if cmd == "begin":
-            env = self.parse_raw_braced_text().strip()
-            return self._parse_environment(env)
+            return self._parse_environment(self.parse_raw_braced_text().strip())
         if cmd in ("limits", "nolimits", "displaystyle", "textstyle", "scriptstyle", "big", "Big", "bigg", "Bigg"):
             return ""
         if cmd in _GREEK_LOWER:
@@ -487,46 +312,28 @@ class _LatexParser:
             return f'<mspace width="{_SPACES[cmd]}"/>'
         if cmd in ("%", "_", "{", "}", "&", "$", "#"):
             return f"<mo>{esc(cmd)}</mo>"
-        if cmd == "\\":
-            return '<mspace linebreak="newline"/>'
-        return f'<mi mathvariant="normal">{esc(cmd)}</mi>'
+        return '<mspace linebreak="newline"/>' if cmd == "\\" else f'<mi mathvariant="normal">{esc(cmd)}</mi>'
 
     def _parse_fence(self) -> str:
         t = self.pop()
         if t is None or t.val == ".":
             return ""
-        if t.kind == "cmd":
-            c = t.val[1:]
-            if c in _SYMBOLS_MO:
-                return _SYMBOLS_MO[c]
-            if c in ("{", "}", "|"):
-                return c
-            return c
-        return t.val
+        return _SYMBOLS_MO.get(t.val[1:], t.val[1:]) if t.kind == "cmd" else t.val
 
     def _parse_environment(self, env: str) -> str:
         if env == "array" and self.peek() and self.peek().val == "{":
             self.parse_raw_braced_text()
-        rows: List[List[str]] = []
-        cur_row: List[str] = []
-        while self.pos < self.n:
-            t = self.peek()
-            assert t is not None
+        rows, cur_row = [], []
+        while (t := self.peek()) is not None:
             if t.kind == "cmd" and t.val == r"\end":
                 self.pop()
                 self.parse_raw_braced_text()
                 break
-            cell_items: List[str] = []
-            while self.pos < self.n:
-                c = self.peek()
-                assert c is not None
-                if c.val == "&" or (c.kind == "cmd" and c.val in (r"\\", r"\end")):
-                    break
-                node = self.parse_scripted()
-                if node:
-                    cell_items.append(node)
-            cell_html = "".join(cell_items) if len(cell_items) <= 1 else f"<mrow>{''.join(cell_items)}</mrow>"
-            cur_row.append(cell_html)
+            cell: List[str] = []
+            while (c := self.peek()) is not None and c.val != "&" and not (c.kind == "cmd" and c.val in (r"\\", r"\end")):
+                if node := self.parse_scripted():
+                    cell.append(node)
+            cur_row.append("".join(cell) if len(cell) <= 1 else f"<mrow>{''.join(cell)}</mrow>")
             nxt = self.peek()
             if nxt is None:
                 break
@@ -542,48 +349,37 @@ class _LatexParser:
                 break
         if cur_row and any(cur_row):
             rows.append(cur_row)
-        mtrs = "".join(
-            "<mtr>" + "".join(f"<mtd>{c}</mtd>" for c in r) + "</mtr>"
-            for r in rows
-        )
-        table = f"<mtable>{mtrs}</mtable>"
+        table = "<mtable>" + "".join("<mtr>" + "".join(f"<mtd>{c}</mtd>" for c in r) + "</mtr>" for r in rows) + "</mtable>"
         lf, rf = _ENV_FENCES.get(env, ("", ""))
-        if lf or rf:
-            l_el = f'<mo stretchy="true">{esc(lf)}</mo>' if lf else ""
-            r_el = f'<mo stretchy="true">{esc(rf)}</mo>' if rf else ""
-            return f"<mrow>{l_el}{table}{r_el}</mrow>"
-        return table
+        if not (lf or rf):
+            return table
+        return f'<mrow>{f"<mo stretchy=\"true\">{esc(lf)}</mo>" if lf else ""}{table}{f"<mo stretchy=\"true\">{esc(rf)}</mo>" if rf else ""}</mrow>'
 
 
+@lru_cache(maxsize=4096)
 def latex_to_mathml(expr: str, display: bool = False) -> str:
     """Convert a LaTeX math expression into 100% offline standards-compliant MathML Core."""
     raw = str(expr or "").strip()
     if not raw:
         return ""
-    tokens = _lex_latex(raw)
-    parser = _LatexParser(tokens, display=display)
-    inner = parser.parse_sequence()
-    disp_attr = "block" if display else "inline"
-    cls = "sn-math sn-math-block" if display else "sn-math sn-math-inline"
-    return f'<math xmlns="{_MATHML_NS}" display="{disp_attr}" class="{cls}">{inner}</math>'
+    body = _LatexParser(raw, _lex_latex(raw), display=display).parse_sequence()
+    mode = "block" if display else "inline"
+    return f'<math xmlns="{_MATHML_NS}" display="{mode}" class="sn-math sn-math-{mode}">{body}</math>'
 
 
 # ---------------------------------------------------------------------------
-# 2. Atomic Inline Tokenizer (Math + Inline Code + Safe HTML Tags vs Prose)
+# 2. Atomic Inline Tokenizer & Operator-Safe Emphasis Engine
 # ---------------------------------------------------------------------------
 
 @dataclass
 class InlineToken:
-    kind: str  # 'text', 'math_display', 'math_inline', 'code_html', 'safe_tag', 'literal'
+    kind: str
     value: str
 
 
 def _find_closing_single_dollar(s: str, start: int) -> int:
-    """Find matching unescaped closing `$` for inline math while rejecting currency like `$5 and $10`."""
     n = len(s)
-    if start + 1 >= n:
-        return -1
-    if s[start + 1].isspace() or s[start + 1] == "$":
+    if start + 1 >= n or s[start + 1].isspace() or s[start + 1] == "$":
         return -1
     i = start + 1
     while i < n:
@@ -594,14 +390,9 @@ def _find_closing_single_dollar(s: str, start: int) -> int:
         if ch == "\n" and i + 1 < n and s[i + 1] == "\n":
             return -1
         if ch == "$":
-            if i > start + 1 and not s[i - 1].isspace():
-                if i + 1 < n and s[i + 1].isdigit():
-                    return -1
-                inner = s[start + 1 : i]
-                if re.match(r"^\d+(?:[.,]\d+)?\s+[A-Za-z\u4e00-\u9fff]", inner):
-                    return -1
-                return i
-            return -1
+            if i <= start + 1 or s[i - 1].isspace() or (i + 1 < n and s[i + 1].isdigit()):
+                return -1
+            return -1 if re.match(r"^\d+(?:[.,]\d+)?\s+[A-Za-z\u4e00-\u9fff]", s[start + 1 : i]) else i
         i += 1
     return -1
 
@@ -609,189 +400,164 @@ def _find_closing_single_dollar(s: str, start: int) -> int:
 def tokenize_inline(text: str) -> List[InlineToken]:
     """Single-pass atomic tokenizer separating math, inline code, and whitelisted tags from prose."""
     s = str(text if text is not None else "")
-    tokens: List[InlineToken] = []
-    n = len(s)
-    i = 0
-    buf: List[str] = []
+    if "$" not in s and "<" not in s:
+        return [InlineToken("text", s)] if s else []
+    tokens, n, i, buf = [], len(s), 0, []
 
-    def _flush_text() -> None:
+    def _flush() -> None:
         if buf:
             tokens.append(InlineToken("text", "".join(buf)))
             buf.clear()
 
     while i < n:
-        if s[i] == "\\" and i + 1 < n and s[i + 1] == "$":
-            _flush_text()
+        ch = s[i]
+        if ch == "\\" and i + 1 < n and s[i + 1] == "$":
+            _flush()
             tokens.append(InlineToken("literal", "$"))
             i += 2
-            continue
-
-        if s[i] == "$" and i + 1 < n and s[i + 1] == "$":
+        elif ch == "$" and i + 1 < n and s[i + 1] == "$":
             end = s.find("$$", i + 2)
             if end != -1 and s[i + 2 : end].strip():
-                _flush_text()
+                _flush()
                 tokens.append(InlineToken("math_display", s[i + 2 : end].strip()))
                 i = end + 2
                 continue
-
-        if s[i] == "$":
-            end = _find_closing_single_dollar(s, i)
-            if end != -1:
-                _flush_text()
+            buf.append(ch)
+            i += 1
+        elif ch == "$":
+            if (end := _find_closing_single_dollar(s, i)) != -1:
+                _flush()
                 tokens.append(InlineToken("math_inline", s[i + 1 : end]))
                 i = end + 1
                 continue
-
-        if s[i] == "<" and s[i : i + 6].lower() == "<code>":
-            m_code = _CODE_HTML_RE.match(s, i)
-            if m_code:
-                _flush_text()
-                tokens.append(InlineToken("code_html", m_code.group(1)))
-                i = m_code.end()
-                continue
-
-        if s[i] == "<":
-            m_tag = _SAFE_INLINE_HTML_RE.match(s, i)
-            if m_tag:
-                _flush_text()
-                tokens.append(InlineToken("safe_tag", m_tag.group(1)))
-                i = m_tag.end()
-                continue
-
-        buf.append(s[i])
-        i += 1
-
-    _flush_text()
+            buf.append(ch)
+            i += 1
+        elif ch == "<" and s[i : i + 6].lower() == "<code>" and (m_c := _CODE_HTML_RE.match(s, i)):
+            _flush()
+            tokens.append(InlineToken("code_html", m_c.group(1)))
+            i = m_c.end()
+        elif ch == "<" and (m_t := _SAFE_INLINE_HTML_RE.match(s, i)):
+            _flush()
+            tokens.append(InlineToken("safe_tag", m_t.group(1)))
+            i = m_t.end()
+        else:
+            buf.append(ch)
+            i += 1
+    _flush()
     return tokens
 
-
-# ---------------------------------------------------------------------------
-# 3. Code-Operator Protection & Recursive Non-Interleaving Emphasis Engine
-# ---------------------------------------------------------------------------
 
 def _is_plausible_inc_var(ident: str) -> bool:
     return bool(ident) and not _RE_UPPER_ACRONYM.search(ident)
 
 
 def _protect_code_plus_tokens(s: str) -> Tuple[str, List[str]]:
-    """
-    Protect code/operator/increment tokens (`C++`, `++obj.val`, `ptr->cnt++`, `++i++`,
-    `i++`, `++i`, `a==b`, `2**3`) from inline emphasis regexes using PUA placeholders.
-    """
+    if "++" not in s and "==" not in s and "**" not in s:
+        return s, []
     tokens: List[str] = []
 
     def _stash(val: str) -> str:
-        idx = len(tokens)
         tokens.append(val)
-        return f"\uE000P{idx}\uE001"
+        return f"\uE000P{len(tokens) - 1}\uE001"
+
+    def _has_open_ul_before(text: str, pos: int) -> bool:
+        # True when the current line prefix before `pos` has an odd count of un-stashed `++` tokens
+        # and the latest one starts a span (`++` followed by non-space).
+        line_start = text.rfind("\n", 0, pos) + 1
+        hits = list(_RE_PLUS_PAIR.finditer(text[line_start:pos]))
+        if len(hits) % 2 == 0:
+            return False
+        after_open = line_start + hits[-1].end()
+        return after_open < pos and not text[after_open].isspace()
 
     def _sub_lang_plus(m: re.Match[str]) -> str:
         start, end = m.start(), m.end()
+        nl = s.find("\n", end)
+        rest = s[end : (nl if nl != -1 else len(s))]
         if start >= 2 and s[start - 2 : start] == "++" and (start == 2 or s[start - 3] != "+"):
-            nl = s.find("\n", end)
-            rest_line = s[end : (nl if nl != -1 else len(s))]
-            if re.match(r"^[，。、；：！？,.;:!?）)\]》」]\s*\+\+\S", rest_line):
+            if re.match(r"^[，。、；：！？,.;:!?）)\]》」]\s*\+\+\S", rest) or not re.match(r"^(?!\s*\+\+)(?:(?!\+\+)[^\n])*?(?<!\s)\+\+(?!\+)", rest):
                 return m.group(0)
-            if not re.match(r"^(?!\s*\+\+)(?:(?!\+\+)[^\n])*?(?<!\s)\+\+(?!\+)", rest_line):
-                return m.group(0)
+        if _has_open_ul_before(s, start) and not _RE_PLUS_PAIR.search(rest):
+            return m.group(0)
         return _stash(m.group(0))
 
-    s = _RE_CODE_LANG_PLUS.sub(_sub_lang_plus, s)
-    s = _RE_MEMBER_INC_BOTH.sub(lambda m: _stash(m.group(0)), s)
-    s = _RE_MEMBER_INC_PREFIX.sub(lambda m: _stash(m.group(0)), s)
-    s = _RE_MEMBER_INC_POSTFIX.sub(lambda m: _stash(m.group(0)), s)
-    s = _RE_DOUBLE_SHORT_INC.sub(lambda m: _stash(m.group(0)), s)
-    s = _RE_BINARY_EQ.sub(lambda m: _stash(m.group(0)), s)
-    s = _RE_EXP_DIGIT.sub(lambda m: _stash(m.group(0)), s)
-    s = _RE_EXP_IDENT.sub(lambda m: _stash(m.group(0)), s)
+    if "++" in s:
+        s = _RE_CODE_LANG_PLUS.sub(_sub_lang_plus, s)
+    for idx_p, pat in enumerate(_RE_PROTECT_PATTERNS):
+        if idx_p == 2:
+            # Keep C/C++ `->`, `::`, `[]` and bare `obj.val++` protected; let file paths/extensions close an active `++...` span.
+            def _sub_post_lval(m: re.Match[str]) -> str:
+                tok = m.group(0)
+                body = tok[:-2]
+                is_file = (m.start() > 0 and s[m.start() - 1] in "/\\") or bool(_RE_PATH_OR_EXT.search(body))
+                if is_file and ("." in body and "->" not in body and "::" not in body and "[" not in body) and _has_open_ul_before(s, m.start()):
+                    return tok
+                return _stash(tok)
+
+            s = pat.sub(_sub_post_lval, s)
+        else:
+            s = pat.sub(lambda m: _stash(m.group(0)), s)
+    if "++" not in s:
+        return s, tokens
 
     out_lines: List[str] = []
     for line in s.split("\n"):
-        if "++" not in line:
-            out_lines.append(line)
-            continue
-        matches = list(_RE_PLUS_PAIR.finditer(line))
+        matches = list(_RE_PLUS_PAIR.finditer(line)) if "++" in line else []
         if not matches:
             out_lines.append(line)
             continue
 
-        def _postfix_ident(pos: int, end: int) -> Optional[str]:
+        def _post_id(pos: int, end: int) -> Optional[str]:
             if not _RE_POSTFIX_AFTER.match(line[end:]):
                 return None
             m_id = _RE_POSTFIX_IDENT.search(line[:pos])
-            if not m_id:
-                return None
-            ident = m_id.group(1)
+            ident = m_id.group(1) if m_id else ""
             return ident if _is_plausible_inc_var(ident) else None
 
-        def _has_unambiguous_close(after_idx: int, pre_ident: str, pre_end_in_line: int) -> bool:
-            for k in range(after_idx + 1, len(matches)):
+        def _has_close(idx_after: int, pre_id: str, pre_end: int) -> bool:
+            for k in range(idx_after + 1, len(matches)):
                 mp, me = matches[k].start(), matches[k].end()
                 if mp > 0 and not line[mp - 1].isspace():
-                    post_id = _postfix_ident(mp, me)
-                    if not post_id:
+                    pid = _post_id(mp, me)
+                    if not pid:
                         return True
-                    mid = line[pre_end_in_line : mp - len(post_id)]
-                    if _RE_INC_PAIR_SEP.match(mid):
-                        continue
-                    if len(pre_ident) <= 2 and len(post_id) <= 2:
+                    mid = line[pre_end : mp - len(pid)]
+                    if _RE_INC_PAIR_SEP.match(mid) or (len(pre_id) <= 2 and len(pid) <= 2 and not (pre_id.isupper() and pid.isupper())):
                         continue
                     return True
             return False
 
-        def _has_any_close(after_idx: int) -> bool:
-            for k in range(after_idx + 1, len(matches)):
-                mp = matches[k].start()
-                if mp > 0 and not line[mp - 1].isspace():
-                    return True
-            return False
-
-        buf: List[str] = []
-        last = 0
-        in_ul = False
+        buf, last, in_ul = [], 0, False
         for idx_m, m in enumerate(matches):
             pos, end = m.start(), m.end()
-            before = line[:pos]
-            after = line[end:]
             if in_ul:
                 if pos > 0 and not line[pos - 1].isspace():
                     in_ul = False
                 continue
-            if _postfix_ident(pos, end):
-                buf.append(line[last:pos])
-                buf.append(_stash("++"))
+            if _post_id(pos, end):
+                buf.extend((line[last:pos], _stash("++")))
                 last = end
                 continue
-            is_pre_ctx = (pos == 0) or not (before[-1].isalnum() or before[-1] in "_+")
-            m_pre = _RE_PREFIX_AFTER.match(after) if is_pre_ctx else None
-            if (
-                m_pre
-                and _is_plausible_inc_var(m_pre.group(1))
-                and not _has_unambiguous_close(idx_m, m_pre.group(1), end + len(m_pre.group(1)))
-            ):
-                buf.append(line[last:pos])
-                buf.append(_stash("++"))
+            is_pre = pos == 0 or not (line[pos - 1].isalnum() or line[pos - 1] in "_+")
+            m_pre = _RE_PREFIX_AFTER.match(line[end:]) if is_pre else None
+            if m_pre and _is_plausible_inc_var(m_pre.group(1)) and not _has_close(idx_m, m_pre.group(1), end + len(m_pre.group(1))):
+                buf.extend((line[last:pos], _stash("++")))
                 last = end
                 continue
-            if after and not after[0].isspace() and _has_any_close(idx_m):
+            if end < len(line) and not line[end].isspace() and any(matches[k].start() > 0 and not line[matches[k].start() - 1].isspace() for k in range(idx_m + 1, len(matches))):
                 in_ul = True
         buf.append(line[last:])
         out_lines.append("".join(buf))
     return "\n".join(out_lines), tokens
 
 
-def _restore_code_plus_tokens(s: str, tokens: List[str]) -> str:
+def _restore_tokens(s: str, tokens: List[str], escape: bool = False) -> str:
     for idx, tok in enumerate(tokens):
-        s = s.replace(f"\uE000P{idx}\uE001", tok)
+        s = s.replace(f"\uE000P{idx}\uE001", esc(tok) if escape else tok)
     return s
 
 
-def _restore_code_plus_tokens_escaped(s: str, tokens: List[str]) -> str:
-    for idx, tok in enumerate(tokens):
-        s = s.replace(f"\uE000P{idx}\uE001", esc(tok))
-    return s
-
-
+_restore_code_plus_tokens = _restore_tokens
 _EMPH_SPECS: Tuple[Tuple[str, re.Pattern[str], str, str], ...] = (
     ("red", _RE_EMPH_RED, '<span class="hl-red">', "</span>"),
     ("ul", _RE_EMPH_UL, '<span class="hl-underline">', "</span>"),
@@ -799,141 +565,65 @@ _EMPH_SPECS: Tuple[Tuple[str, re.Pattern[str], str, str], ...] = (
 )
 
 
-def _find_earliest_emph(s: str, skip_kinds: frozenset[str] = frozenset()) -> Optional[Tuple[str, re.Match[str], str, str]]:
-    best: Optional[Tuple[str, re.Match[str], str, str]] = None
-    for kind, pat, open_tag, close_tag in _EMPH_SPECS:
-        if kind in skip_kinds:
-            continue
-        m = pat.search(s)
-        if m is None:
-            continue
-        if best is None or m.start() < best[1].start():
-            best = (kind, m, open_tag, close_tag)
-    return best
-
-
-def _render_emph_recursive(s: str, skip_kinds: frozenset[str] = frozenset()) -> str:
-    out: List[str] = []
-    pos = 0
-    n = len(s)
+def _walk_emph(s: str, wrap_fn: Callable[[str, str, str, str], str], skip: frozenset[str] = frozenset()) -> str:
+    out, pos, n = [], 0, len(s)
     while pos < n:
-        found = _find_earliest_emph(s[pos:], skip_kinds)
-        if found is None:
-            out.append(s[pos:])
+        sub, best = s[pos:], None
+        for kind, pat, otag, ctag in _EMPH_SPECS:
+            if kind not in skip and (m := pat.search(sub)) is not None and (best is None or m.start() < best[1].start()):
+                best = (kind, m, otag, ctag)
+        if best is None:
+            out.append(sub)
             break
-        kind, m, open_tag, close_tag = found
-        if m.start() > 0:
-            out.append(s[pos : pos + m.start()])
-        inner_rendered = _render_emph_recursive(m.group(1), skip_kinds | {kind})
-        out.append(f"{open_tag}{inner_rendered}{close_tag}")
+        kind, m, otag, ctag = best
+        if m.start():
+            out.append(sub[: m.start()])
+        out.append(wrap_fn(kind, _walk_emph(m.group(1), wrap_fn, skip | {kind}), otag, ctag))
         pos += m.end()
     return "".join(out)
 
 
-def _strip_emph_recursive(s: str, skip_kinds: frozenset[str] = frozenset()) -> str:
+@lru_cache(maxsize=4096)
+def _strip_rich_markup_cached(raw: str) -> str:
+    if not raw or not any(ch in raw for ch in ("*", "+", "=", "$", "<")):
+        return raw.strip()
     out: List[str] = []
-    pos = 0
-    n = len(s)
-    while pos < n:
-        found = _find_earliest_emph(s[pos:], skip_kinds)
-        if found is None:
-            out.append(s[pos:])
-            break
-        kind, m, _, _ = found
-        if m.start() > 0:
-            out.append(s[pos : pos + m.start()])
-        out.append(_strip_emph_recursive(m.group(1), skip_kinds | {kind}))
-        pos += m.end()
-    return "".join(out)
-
-
-def _collect_emph_recursive(
-    s: str,
-    tokens: List[str],
-    bold_counter: Counter[str],
-    ul_counter: Counter[str],
-    red_counter: Counter[str],
-    skip_kinds: frozenset[str] = frozenset(),
-) -> str:
-    out: List[str] = []
-    pos = 0
-    n = len(s)
-    while pos < n:
-        found = _find_earliest_emph(s[pos:], skip_kinds)
-        if found is None:
-            out.append(s[pos:])
-            break
-        kind, m, _, _ = found
-        if m.start() > 0:
-            out.append(s[pos : pos + m.start()])
-        inner_plain = _collect_emph_recursive(
-            m.group(1),
-            tokens,
-            bold_counter,
-            ul_counter,
-            red_counter,
-            skip_kinds | {kind},
-        )
-        restored_phrase = _restore_code_plus_tokens(inner_plain, tokens).strip()
-        if restored_phrase:
-            if kind == "bold":
-                bold_counter[restored_phrase] += 1
-            elif kind == "ul":
-                ul_counter[restored_phrase] += 1
-            elif kind == "red":
-                red_counter[restored_phrase] += 1
-        out.append(inner_plain)
-        pos += m.end()
-    return "".join(out)
-
-
-def strip_rich_markup(text: Any) -> str:
-    """Strip inline emphasis markers and whitelisted HTML tags while preserving math & `<...>`/operators."""
-    tokens = tokenize_inline(str(text if text is not None else ""))
-    out: List[str] = []
-    for tok in tokens:
+    for tok in tokenize_inline(raw):
         if tok.kind in ("math_display", "math_inline", "code_html", "literal"):
             out.append(tok.value)
-        elif tok.kind == "safe_tag":
-            continue
-        else:
-            s = _RE_WHITELIST_HTML_TAG.sub("", tok.value)
-            s_prot, plus_tokens = _protect_code_plus_tokens(s)
-            s_clean = _strip_emph_recursive(s_prot)
-            out.append(_restore_code_plus_tokens(s_clean, plus_tokens))
+        elif tok.kind != "safe_tag":
+            s_prot, ptoks = _protect_code_plus_tokens(_RE_WHITELIST_HTML_TAG.sub("", tok.value))
+            out.append(_restore_tokens(_walk_emph(s_prot, lambda _k, inner, _o, _c: inner), ptoks))
     return "".join(out).strip()
 
 
+def strip_rich_markup(text: Any) -> str:
+    return _strip_rich_markup_cached(str(text if text is not None else ""))
+
+
 def _clean_chapter_title(chapter_title: str) -> str:
-    orig_clean = strip_rich_markup(chapter_title)
-    stripped = _RE_CHAPTER_PREFIX.sub("", orig_clean).strip()
-    return stripped or orig_clean
+    orig = strip_rich_markup(chapter_title)
+    return _RE_CHAPTER_PREFIX.sub("", orig).strip() or orig
 
 
 def format_chapter_heading(chapter_num: Any, chapter_title: str) -> str:
-    """Format '第X章 标题' while stripping any redundant leading chapter prefix."""
     return f"第{chapter_num}章 {_clean_chapter_title(chapter_title)}"
 
 
 def _render_prose_segment(raw: str, preserve_br: bool = True) -> str:
-    """Protect raw code operators first (before escaping `->` to `-&gt;`), then escape & parse emphasis."""
-    prot, plus_tokens = _protect_code_plus_tokens(raw)
-    escaped = esc(prot)
-    rendered = _render_emph_recursive(escaped)
-    rendered = _restore_code_plus_tokens_escaped(rendered, plus_tokens)
-    if preserve_br:
-        rendered = rendered.replace("\n", "<br>")
-    return rendered
+    prot, ptoks = _protect_code_plus_tokens(raw)
+    rendered = _restore_tokens(_walk_emph(esc(prot), lambda _k, inner, o, c: f"{o}{inner}{c}"), ptoks, escape=True)
+    return rendered.replace("\n", "<br>") if preserve_br else rendered
 
 
-def render_rich_inline(text: Any, preserve_br: bool = True) -> str:
-    """
-    Atomically render math ($...$/$$...$$ -> offline MathML Core), inline `<code>...</code>`,
-    whitelisted HTML tags, protected code/operators, and strictly nested emphasis markers.
-    """
-    tokens = tokenize_inline(str(text if text is not None else ""))
+@lru_cache(maxsize=4096)
+def _render_rich_inline_cached(raw: str, preserve_br: bool = True) -> str:
+    if not raw:
+        return ""
+    if not any(ch in raw for ch in _INLINE_SPECIAL):
+        return esc(raw)
     parts: List[str] = []
-    for tok in tokens:
+    for tok in tokenize_inline(raw):
         if tok.kind == "math_display":
             parts.append(latex_to_mathml(tok.value, display=True))
         elif tok.kind == "math_inline":
@@ -945,15 +635,14 @@ def render_rich_inline(text: Any, preserve_br: bool = True) -> str:
         elif tok.kind == "safe_tag":
             inner = tok.value.strip()
             low = inner.lower()
-            if low == "u":
-                parts.append('<span class="hl-underline">')
-            elif low == "/u":
-                parts.append("</span>")
-            else:
-                parts.append(f"<{inner}>")
+            parts.append('<span class="hl-underline">' if low == "u" else ("</span>" if low == "/u" else f"<{inner}>"))
         else:
             parts.append(_render_prose_segment(tok.value, preserve_br=preserve_br))
     return "".join(parts)
+
+
+def render_rich_inline(text: Any, preserve_br: bool = True) -> str:
+    return _render_rich_inline_cached(str(text if text is not None else ""), preserve_br)
 
 
 def esc_br(text: Any) -> str:
@@ -964,47 +653,24 @@ def render_code_with_lab_highlights(c_raw: str, text_markers: Optional[bool] = N
     """Render code block text, escaping HTML and highlighting [[RED]]...[[/RED]] spans."""
     if text_markers is None:
         text_markers = os.environ.get("STARNOTE_LAB_TEXT_MARKERS", "").strip() == "1"
-    parts: List[str] = []
-    last = 0
-    has_red = False
+    if "[[RED]]" not in c_raw:
+        return esc(c_raw.replace("[[/RED]]", "")), False
+    parts, last, has_red = [], 0, False
     for m in _RE_CODE_LAB_RED.finditer(c_raw):
         if m.start() > last:
             parts.append(esc(c_raw[last : m.start()].replace("[[RED]]", "").replace("[[/RED]]", "")))
         inner = m.group(1).replace("[[RED]]", "").replace("[[/RED]]", "")
         if text_markers:
-            line_start = c_raw.rfind("\n", 0, m.start()) + 1
-            line_end = c_raw.find("\n", m.end())
-            if line_end == -1:
-                line_end = len(c_raw)
-            before_on_line = c_raw[line_start : m.start()]
-            after_on_line = c_raw[m.end() : line_end]
-            is_inline = ("\n" not in inner) and (bool(before_on_line.strip()) or bool(after_on_line.strip()))
-            if is_inline:
-                parts.append(
-                    f'<span class="code-lab-marker">【实验必填→</span>'
-                    f'<span class="code-lab-fill">{esc(inner)}</span>'
-                    f'<span class="code-lab-marker">←必填结束】</span>'
-                )
+            ls, le = c_raw.rfind("\n", 0, m.start()) + 1, c_raw.find("\n", m.end())
+            before, after = c_raw[ls : m.start()], c_raw[m.end() : (len(c_raw) if le == -1 else le)]
+            if "\n" not in inner and (before.strip() or after.strip()):
+                parts.append(f'<span class="code-lab-marker">【实验必填→</span><span class="code-lab-fill">{esc(inner)}</span><span class="code-lab-marker">←必填结束】</span>')
             else:
-                if before_on_line:
-                    indent = before_on_line
-                    parts.append(
-                        f'<span class="code-lab-marker">【实验必填-开始】</span>\n'
-                        f'{esc(indent)}<span class="code-lab-fill">{esc(inner)}</span>\n'
-                        f'{esc(indent)}<span class="code-lab-marker">【实验必填-结束】</span>'
-                    )
-                else:
-                    m_lead = re.match(r"[ \t]*", inner)
-                    indent = m_lead.group(0) if m_lead else ""
-                    parts.append(
-                        f'{esc(indent)}<span class="code-lab-marker">【实验必填-开始】</span>\n'
-                        f'<span class="code-lab-fill">{esc(inner)}</span>\n'
-                        f'{esc(indent)}<span class="code-lab-marker">【实验必填-结束】</span>'
-                    )
+                indent = before if before else re.match(r"[ \t]*", inner).group(0)  # type: ignore[union-attr]
+                parts.append(f'{"" if before else esc(indent)}<span class="code-lab-marker">【实验必填-开始】</span>\n{esc(before)}<span class="code-lab-fill">{esc(inner)}</span>\n{esc(indent)}<span class="code-lab-marker">【实验必填-结束】</span>')
         else:
             parts.append(f'<span class="code-lab-fill">{esc(inner)}</span>')
-        has_red = True
-        last = m.end()
+        has_red, last = True, m.end()
     if last < len(c_raw):
         parts.append(esc(c_raw[last:].replace("[[RED]]", "").replace("[[/RED]]", "")))
     return "".join(parts), has_red
@@ -1023,172 +689,88 @@ def render_rich_block(value: Any) -> str:
             if s0.startswith("$$") and s0.endswith("$$") and len(s0) > 4:
                 return f'<div class="math-display-wrap">{latex_to_mathml(s0[2:-2].strip(), display=True)}</div>'
             return f'<p class="body-p">{render_rich_inline(s0)}</p>'
-        lis = []
-        for it in items:
-            cleaned = re.sub(r"^\s*(?:[-•·]|(?<!\*)\*(?!\*))\s+", "", it.strip())
-            lis.append(f"<li>{render_rich_inline(cleaned)}</li>")
-        return f'<ul class="kp-list">{"".join(lis)}</ul>'
-
+        return '<ul class="kp-list">' + "".join(f"<li>{render_rich_inline(_RE_BLOCK_BULLET.sub(r'\\1', it.strip()))}</li>" for it in items) + "</ul>"
     raw = str(value).replace("\r\n", "\n").replace("\r", "\n")
     if not raw.strip():
         return ""
-
-    lines = raw.split("\n")
-    out: List[str] = []
-    i = 0
+    lines, out, i, has_prev = raw.split("\n"), [], 0, False
     n = len(lines)
-    has_prev_block = False
-
     while i < n:
-        ln = lines[i]
-        if not ln.strip():
+        ln, stripped = lines[i], lines[i].strip()
+        if not stripped:
             i += 1
             continue
-
-        stripped = ln.strip()
         if stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 4:
             out.append(f'<div class="math-display-wrap">{latex_to_mathml(stripped[2:-2].strip(), display=True)}</div>')
-            i += 1
-            has_prev_block = True
+            i, has_prev = i + 1, True
             continue
-
-        m_bul = _RE_BLOCK_BULLET.match(ln)
-        if m_bul:
-            lis_b: List[str] = []
-            while i < n:
-                mb = _RE_BLOCK_BULLET.match(lines[i])
-                if not mb:
-                    break
-                lis_b.append(f"<li>{render_rich_inline(mb.group(1).strip())}</li>")
+        if _RE_BLOCK_BULLET.match(ln):
+            lis = []
+            while i < n and (mb := _RE_BLOCK_BULLET.match(lines[i])):
+                lis.append(f"<li>{render_rich_inline(mb.group(1).strip())}</li>")
                 i += 1
-            out.append(f'<ul class="kp-list">{"".join(lis_b)}</ul>')
-            has_prev_block = True
+            out.append(f'<ul class="kp-list">{"".join(lis)}</ul>')
+            has_prev = True
             continue
-
-        m_num = _RE_BLOCK_NUM.match(ln)
-        if m_num:
-            j = i
-            num_items: List[Tuple[int, str]] = []
-            while j < n:
-                mn = _RE_BLOCK_NUM.match(lines[j])
-                if not mn:
-                    break
-                num_items.append((int(mn.group(1)), mn.group(2).strip()))
+        if _RE_BLOCK_NUM.match(ln):
+            j, nums = i, []
+            while j < n and (mn := _RE_BLOCK_NUM.match(lines[j])):
+                nums.append((int(mn.group(1)), mn.group(2).strip()))
                 j += 1
-            if len(num_items) >= 2 or has_prev_block:
-                start_num = num_items[0][0]
-                start_attr = f' start="{start_num}"' if start_num != 1 else ""
-                lis_n = [f"<li>{render_rich_inline(txt)}</li>" for _, txt in num_items]
-                out.append(f'<ol class="kp-olist"{start_attr}>{"".join(lis_n)}</ol>')
+            if len(nums) >= 2 or has_prev:
+                sa = f' start="{nums[0][0]}"' if nums[0][0] != 1 else ""
+                out.append(f'<ol class="kp-olist"{sa}>' + "".join(f"<li>{render_rich_inline(t)}</li>" for _, t in nums) + "</ol>")
                 i = j
-                has_prev_block = True
-                continue
-            out.append(f'<p class="body-p">{render_rich_inline(stripped)}</p>')
-            i += 1
-            has_prev_block = True
+            else:
+                out.append(f'<p class="body-p">{render_rich_inline(stripped)}</p>')
+                i += 1
+            has_prev = True
             continue
-
-        m_sub = _RE_BLOCK_SUBNUM.match(ln)
-        if m_sub:
-            j = i
-            sub_items: List[Tuple[str, str]] = []
-            while j < n:
-                ms = _RE_BLOCK_SUBNUM.match(lines[j])
-                if not ms:
-                    break
-                sub_items.append((ms.group(1), ms.group(2).strip()))
-                j += 1
-            if len(sub_items) >= 2:
-                lis_s = [
-                    f'<li><span class="sub-idx">{esc(marker)}</span> {render_rich_inline(txt)}</li>'
-                    for marker, txt in sub_items
-                ]
-                out.append(f'<ul class="kp-plain-list">{"".join(lis_s)}</ul>')
-                i = j
-                has_prev_block = True
-                continue
+        for pat in (_RE_BLOCK_SUBNUM, _RE_BLOCK_CN_NUM):
+            if pat.match(ln):
+                j, subs = i, []
+                while j < n and (ms := pat.match(lines[j])):
+                    subs.append((ms.group(1), ms.group(2).strip()))
+                    j += 1
+                if len(subs) >= 2:
+                    out.append('<ul class="kp-plain-list">' + "".join(f'<li><span class="sub-idx">{esc(m)}</span> {render_rich_inline(t)}</li>' for m, t in subs) + "</ul>")
+                    i = j
+                else:
+                    out.append(f'<p class="body-p">{render_rich_inline(stripped)}</p>')
+                    i += 1
+                has_prev = True
+                break
+        else:
             out.append(f'<p class="body-p">{render_rich_inline(stripped)}</p>')
-            i += 1
-            has_prev_block = True
-            continue
-
-        m_cn = _RE_BLOCK_CN_NUM.match(ln)
-        if m_cn:
-            j = i
-            cn_items: List[Tuple[str, str]] = []
-            while j < n:
-                mc = _RE_BLOCK_CN_NUM.match(lines[j])
-                if not mc:
-                    break
-                cn_items.append((mc.group(1), mc.group(2).strip()))
-                j += 1
-            if len(cn_items) >= 2:
-                lis_c = [
-                    f'<li><span class="sub-idx">{esc(marker)}</span> {render_rich_inline(txt)}</li>'
-                    for marker, txt in cn_items
-                ]
-                out.append(f'<ul class="kp-plain-list">{"".join(lis_c)}</ul>')
-                i = j
-                has_prev_block = True
-                continue
-            out.append(f'<p class="body-p">{render_rich_inline(stripped)}</p>')
-            i += 1
-            has_prev_block = True
-            continue
-
-        out.append(f'<p class="body-p">{render_rich_inline(stripped)}</p>')
-        i += 1
-        has_prev_block = True
-
+            i, has_prev = i + 1, True
     return "".join(out)
 
 
-def collect_emphasis_stats(
-    obj: Any,
-    bold_counter: Counter[str],
-    ul_counter: Counter[str],
-    red_counter: Counter[str],
-) -> int:
-    """
-    Recursively collect emphasis phrase counts and non-whitespace plain char count.
-    Atomically skips math ($...$, $$...$$), `<code>...</code>`, `file`, and raw `code` strings,
-    and protects code operators & nested emphasis (`**++foo++**`).
-    """
+def collect_emphasis_stats(obj: Any, bold_counter: Counter[str], ul_counter: Counter[str], red_counter: Counter[str]) -> int:
+    """Recursively collect emphasis phrase counts and non-whitespace plain char count."""
     if isinstance(obj, str):
         total = 0
         for tok in tokenize_inline(obj):
             if tok.kind in ("math_display", "math_inline", "code_html", "literal"):
-                total += len(re.sub(r"\s+", "", tok.value))
-                continue
-            if tok.kind == "safe_tag":
-                continue
-            s = _RE_WHITELIST_HTML_TAG.sub("", tok.value)
-            s_prot, plus_tokens = _protect_code_plus_tokens(s)
-            plain = _collect_emph_recursive(s_prot, plus_tokens, bold_counter, ul_counter, red_counter)
-            plain = _restore_code_plus_tokens(plain, plus_tokens)
-            total += len(re.sub(r"\s+", "", plain))
+                total += len(_RE_WS.sub("", tok.value))
+            elif tok.kind != "safe_tag":
+                s_prot, ptoks = _protect_code_plus_tokens(_RE_WHITELIST_HTML_TAG.sub("", tok.value))
+
+                def _record(kind: str, inner: str, _o: str, _c: str) -> str:
+                    if phrase := _restore_tokens(inner, ptoks).strip():
+                        (bold_counter if kind == "bold" else (ul_counter if kind == "ul" else red_counter))[phrase] += 1
+                    return inner
+
+                total += len(_RE_WS.sub("", _restore_tokens(_walk_emph(s_prot, _record), ptoks)))
         return total
     if isinstance(obj, list):
         return sum(collect_emphasis_stats(x, bold_counter, ul_counter, red_counter) for x in obj)
     if isinstance(obj, dict):
-        total = 0
-        for k, v in obj.items():
-            if k in ("file", "svg_spec") or (k == "code" and isinstance(v, str)):
-                continue
-            total += collect_emphasis_stats(v, bold_counter, ul_counter, red_counter)
-        return total
+        return sum(collect_emphasis_stats(v, bold_counter, ul_counter, red_counter) for k, v in obj.items() if k not in ("file", "svg_spec") and not (k == "code" and isinstance(v, str)))
     return 0
 
 
 def analyze_emphasis(text: str) -> Dict[str, Any]:
-    """Return bold/underline/red lists and plain char count for a single string (ignoring math/code)."""
-    b_c: Counter[str] = Counter()
-    u_c: Counter[str] = Counter()
-    r_c: Counter[str] = Counter()
+    b_c, u_c, r_c = Counter(), Counter(), Counter()
     chars = collect_emphasis_stats(str(text or ""), b_c, u_c, r_c)
-    return {
-        "bold": list(b_c.elements()),
-        "underline": list(u_c.elements()),
-        "red": list(r_c.elements()),
-        "plain_chars": chars,
-    }
+    return {"bold": list(b_c.elements()), "underline": list(u_c.elements()), "red": list(r_c.elements()), "plain_chars": chars}

@@ -1,0 +1,183 @@
+<body<!--__BODY_CLASS__-->>
+
+<header class="topbar no-print">
+  <button class="btn" id="menuBtn" type="button" title="展开或收起左侧章节目录" aria-expanded="true">☰<span class="hide-xs"> 目录</span></button>
+  <div class="brand"><!--__BRAND_TEXT__--></div>
+  <div class="toolbar-actions">
+    <button class="btn" id="coreToggleBtn" type="button" title="仅显示大纲核心重点与点名习题">★<span class="hide-xs"> 只看重点</span></button>
+    <!--__QUIZ_BTNS__-->
+    <button class="btn" id="clozeToggleBtn" type="button" title="背诵遮罩：点击隐藏重点词 (c)">背<span class="hide-xs">诵</span></button>
+    <div class="seg-group" id="themeSeg" role="group" aria-label="配色主题">
+      <button class="btn" type="button" data-theme-opt="light" title="清爽主题">浅<span class="hide-xs">色</span></button>
+      <button class="btn" type="button" data-theme-opt="sepia" title="纸感护眼主题">纸<span class="hide-xs">感</span></button>
+      <button class="btn" type="button" data-theme-opt="dark" title="暗黑主题">暗<span class="hide-xs">色</span></button>
+    </div>
+    <div class="seg-group hide-xs" role="group" aria-label="正文字号">
+      <button class="btn" id="fontDecBtn" type="button" title="减小字号">A-</button>
+      <button class="btn" id="fontIncBtn" type="button" title="增大字号">A+</button>
+    </div>
+    <button class="btn hide-xs" id="shortcutHelpBtn" type="button" title="快捷键帮助 (?)" aria-haspopup="dialog">?</button>
+  </div>
+  <div class="search-wrap">
+    <input class="search-input" id="searchInput" type="search" placeholder="搜索 /" autocomplete="off" aria-label="搜索知识点或习题">
+    <button class="search-clear" id="searchClear" type="button" aria-label="清空搜索">×</button>
+    <div class="search-results" id="searchResults"></div>
+  </div>
+</header>
+<div class="progress-line no-print" id="progressLine"></div>
+<div class="sidebar-backdrop no-print" id="sidebarBackdrop"></div>
+
+<div class="layout">
+  <aside class="sidebar no-print" id="sidebar">
+    <div class="sidebar-head">
+      <span class="sidebar-head-title">章节目录</span>
+      <div class="sidebar-head-btns"><button id="expandAllBtn" type="button">展开</button><button id="collapseAllBtn" type="button">折叠</button></div>
+    </div>
+    <div class="dash-card no-print" id="dashCard">
+      <div class="dash-stats"><span id="dashStatText">掌握进度 0/0 (0%)</span><span class="dash-wrong" id="dashWrongCount">错题 0</span></div>
+      <div class="prog-track"><div class="prog-fill" id="dashProgFill"></div></div>
+      <div class="dash-btn-row">
+        <button type="button" class="dash-export-btn" id="btnExportProgress">导出进度</button>
+        <button type="button" class="dash-export-btn" id="btnImportProgress">导入进度</button>
+      </div>
+      <input type="file" id="importProgressInput" accept=".json,application/json" style="display:none;">
+    </div>
+    <nav class="sidebar-nav" id="sidebarNav"><!--__TOC_NAV__--></nav>
+  </aside>
+
+  <main class="main-wrap">
+    <div class="content-container" id="contentRoot">
+      <div class="filter-bar no-print" id="filterBar">
+        <select id="selChapter" class="filter-sel" aria-label="按章节筛选" style="display:none;"><!--__CHAPTER_OPTS__--></select>
+        <div class="ch-multi-wrap" id="chapterMultiWrap">
+          <button class="btn" id="chapterMultiBtn" type="button" aria-expanded="false" aria-haspopup="listbox">全部章节 ▾</button>
+          <div class="ch-multi-pop" id="chapterMultiPop" role="listbox" aria-multiselectable="true" aria-label="多选章节">
+            <div class="ch-multi-head"><button class="btn ch-multi-act" id="chSelAllBtn" type="button">全选</button><button class="btn ch-multi-act" id="chSelInvertBtn" type="button">反选</button><button class="btn ch-multi-act" id="chSelClearBtn" type="button">清空</button></div>
+            <div id="chapterMultiList"></div>
+          </div>
+        </div>
+        <select id="selLevel" class="filter-sel" aria-label="按考纲等级筛选">
+          <option value="all">全部考点</option><option value="core">仅核心重点</option><option value="exam">考纲考点(含核心)</option>
+        </select>
+        <select id="selOrigin" class="filter-sel" aria-label="按题目来源筛选">
+          <option value="all">全部题源</option><option value="original">仅原题</option><option value="mock">仅模拟题</option>
+        </select>
+        <select id="selStatus" class="filter-sel" aria-label="按掌握状态筛选">
+          <option value="all">全部状态</option><option value="unmastered">仅未掌握</option><option value="wrong">仅错题本</option>
+        </select>
+        <div class="radar-wrap" id="focusRadarWrap">
+          <button class="btn" id="focusRadarBtn" type="button" aria-expanded="false" aria-haspopup="dialog">核心词雷达</button>
+          <div class="radar-pop" id="focusRadarPop" role="dialog" aria-label="核心重点词雷达">
+            <div class="radar-head"><span>自动识别核心重点词</span><span id="focusRadarMeta" class="sr-crumb"></span></div>
+            <div class="radar-list" id="focusRadarList"></div>
+          </div>
+        </div>
+        <button class="btn" id="btnResetFilters" type="button">重置筛选</button>
+        <span class="kbd-hint hide-xs">j/k 跳转 · Space 答案 · m 会了 · w 错题 · c 背诵 · / 搜索 · ? 帮助</span>
+      </div>
+
+      <div class="core-banner no-print"><span><!--__CORE_BANNER_TEXT__--></span><button class="btn" id="exitCoreBtn" type="button">恢复全书内容</button></div>
+      <div class="cloze-banner no-print" id="clozeBanner">
+        <span class="cloze-meta"><span>背诵遮罩</span><span id="clozeCountText">已揭晓 0 / 0</span></span>
+        <div class="cloze-ctrls">
+          <div class="seg-group" id="clozeTierSeg" role="group" aria-label="遮罩等级">
+            <button class="btn" type="button" data-cloze-tier="core">只挖核心</button>
+            <button class="btn" type="button" data-cloze-tier="key">核心+重点</button>
+          </div>
+          <button class="btn" id="clozeRevealAllBtn" type="button">全部揭晓</button>
+          <button class="btn" id="clozeResetBtn" type="button">重新遮罩</button>
+          <button class="btn" id="exitClozeBtn" type="button">退出</button>
+        </div>
+      </div>
+      <div class="quiz-banner no-print"><span>只看习题模式：默认隐藏答案，可单题或一键展开</span><button class="btn" id="exitQuizBtn" type="button">返回完整笔记</button></div>
+      <div class="blind-banner no-print" id="blindBanner">
+        <div class="blind-row-top">
+          <span class="blind-status" id="blindStatusText">盲刷卡片</span>
+          <div class="blind-ctrl-btns">
+            <button class="btn active" id="blindDeckBtn" type="button">逐题卡片</button><button class="btn" id="blindShuffleBtn" type="button">随机乱序</button>
+            <button class="btn" id="blindReshuffleBtn" type="button" style="display:none;">重新洗牌</button><button class="btn" id="blindHideAnsBtn" type="button">收起答案</button>
+            <button class="btn" id="exitBlindBtn" type="button">退出盲刷</button>
+          </div>
+        </div>
+        <div class="blind-row-filters">
+          <div class="seg-group" id="blindOriginSeg" role="group" aria-label="按题源快速筛选">
+            <button class="btn active" type="button" data-blind-origin="all">全部</button><button class="btn" type="button" data-blind-origin="original">原题</button><button class="btn" type="button" data-blind-origin="mock">模拟题</button>
+          </div>
+          <div class="ch-multi-wrap" id="blindSubOriginWrap">
+            <button class="btn" id="blindSubOriginBtn" type="button" aria-expanded="false">全部子来源 ▾</button>
+            <div class="ch-multi-pop" id="blindSubOriginPop" role="listbox" aria-multiselectable="true">
+              <div class="ch-multi-head"><button class="btn ch-multi-act" id="subOrigSelAllBtn" type="button">全选</button><button class="btn ch-multi-act" id="subOrigSelInvertBtn" type="button">反选</button><button class="btn ch-multi-act" id="subOrigSelClearBtn" type="button">清空</button></div>
+              <div id="blindSubOriginList"></div>
+            </div>
+          </div>
+          <div class="ch-multi-wrap" id="blindQTypeWrap">
+            <button class="btn" id="blindQTypeBtn" type="button" aria-expanded="false">全部题型 ▾</button>
+            <div class="ch-multi-pop" id="blindQTypePop" role="listbox" aria-multiselectable="true">
+              <div class="ch-multi-head"><button class="btn ch-multi-act" id="qTypeSelAllBtn" type="button">全选</button><button class="btn ch-multi-act" id="qTypeSelInvertBtn" type="button">反选</button><button class="btn ch-multi-act" id="qTypeSelClearBtn" type="button">清空</button></div>
+              <div id="blindQTypeList"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="blind-stage no-print" id="blindStage">
+        <div class="blind-deck-wrap" id="blindDeckWrap">
+          <div id="blindDeckHead">
+            <div class="blind-deck-meta">
+              <span class="blind-deck-crumb" id="blindDeckCrumb"></span><a id="blindOriginJump" class="jump-link" href="#">查看原考点</a>
+              <div class="blind-deck-nav-ctrl">
+                <span>跳至 <input id="blindJumpInput" class="blind-jump-input" type="number" min="1" inputmode="numeric" aria-label="输入题目序号跳转"> <span id="blindDeckCounter">/ 0</span> <button class="btn" id="blindJumpGoBtn" type="button">跳</button></span>
+                <button class="btn" id="blindGridBtn" type="button" aria-expanded="false">答题卡</button>
+              </div>
+            </div>
+            <div class="blind-prog-track"><div class="blind-prog-fill" id="blindDeckProgFill"></div></div>
+            <div class="blind-grid-panel" id="blindGridPanel">
+              <div class="blind-grid-head">
+                <div class="blind-grid-legend"><span><i class="blind-leg-dot is-current"></i>当前</span><span><i class="blind-leg-dot is-mastered"></i>已掌握</span><span><i class="blind-leg-dot is-wrong"></i>错题</span><span><i class="blind-leg-dot"></i>未做</span></div>
+                <button class="btn" id="blindGridCloseBtn" type="button">收起</button>
+              </div>
+              <div class="blind-grid-cells" id="blindGridCells"></div>
+            </div>
+          </div>
+          <div class="blind-card-slot" id="blindCardSlot"></div>
+          <div class="blind-deck-actions" id="blindDeckActions">
+            <button class="btn" id="blindPrevBtn" type="button">← 上一题 (k)</button><button class="btn blind-reveal-btn" id="blindRevealBtn" type="button">揭晓答案 (Space)</button>
+            <button class="btn blind-master-btn" id="blindMasterNextBtn" type="button">✓ 会了 → 下一题 (m)</button><button class="btn blind-wrong-btn" id="blindWrongNextBtn" type="button">✗ 错题 → 下一题 (w)</button>
+            <button class="btn" id="blindNextBtn" type="button">下一题 (j) →</button>
+          </div>
+        </div>
+        <div class="blind-state-card" id="blindDoneCard" style="display:none;">
+          <div class="blind-state-title">本轮盲刷已完成</div><div class="blind-state-sub" id="blindDoneSummary"></div>
+          <div class="blind-state-btns"><button class="btn active" id="blindRestartBtn" type="button">再刷一轮</button><button class="btn" id="blindWrongOnlyBtn" type="button">只刷错题</button><button class="btn" id="blindDoneExitBtn" type="button">退出盲刷</button></div>
+        </div>
+        <div class="blind-state-card" id="blindEmptyCard" style="display:none;">
+          <div class="blind-state-title">当前筛选条件下暂无题目</div><div class="blind-state-sub">可重置筛选条件或切换题源、题型后继续盲刷。</div>
+          <div class="blind-state-btns"><button class="btn active" id="blindEmptyResetBtn" type="button">重置筛选</button><button class="btn" id="blindEmptyExitBtn" type="button">退出盲刷</button></div>
+        </div>
+        <div id="blindListSlot" style="display:none;"></div>
+      </div>
+      <!--__MAIN_CONTENT__-->
+    </div>
+  </main>
+</div>
+
+<button class="back-top no-print" id="backTopBtn" type="button" title="返回顶部" aria-label="返回顶部">↑</button>
+<div class="resume-toast no-print" id="resumeToast"><span id="resumeText">检测到上次阅读进度</span><button class="btn active" id="resumeGoBtn" type="button">继续</button><button class="btn" id="resumeCloseBtn" type="button" aria-label="关闭提示">×</button></div>
+<div class="app-toast no-print" id="appToast" role="status" aria-live="polite"></div>
+<div class="shortcut-modal no-print" id="shortcutModal" role="dialog" aria-modal="true" aria-label="键盘快捷键帮助">
+  <div class="shortcut-card">
+    <div class="shortcut-head"><span>键盘快捷键</span><button class="btn" id="shortcutCloseBtn" type="button" aria-label="关闭">×</button></div>
+    <table><tbody>
+      <tr><td><kbd>j</kbd> / <kbd>k</kbd></td><td>跳转到下一 / 上一知识点或习题</td></tr>
+      <tr><td><kbd>Space</kbd></td><td>展开或收起当前聚焦题目的答案</td></tr>
+      <tr><td><kbd>m</kbd> / <kbd>w</kbd></td><td>标记当前项为已掌握 / 错题本</td></tr>
+      <tr><td><kbd>c</kbd></td><td>开关 2 级智能背诵遮罩（点击逐个揭晓）</td></tr>
+      <tr><td><kbd>/</kbd> 或 <kbd>Ctrl+K</kbd></td><td>聚焦顶部全文搜索框</td></tr>
+      <tr><td><kbd>?</kbd> / <kbd>Esc</kbd></td><td>打开快捷键面板 / 关闭任意弹窗</td></tr>
+    </tbody></table>
+  </div>
+</div>
+<div class="lightbox no-print" id="lightbox" role="dialog" aria-modal="true" aria-label="图片预览">
+  <div class="lb-bar"><div id="lbTitle">图片预览</div><div class="lb-ctrls"><button class="lb-btn" id="lbPrev" type="button">← 上一张</button><button class="lb-btn" id="lbNext" type="button">下一张 →</button><button class="lb-btn" id="lbZoomOut" type="button">-</button><button class="lb-btn" id="lbZoomReset" type="button">100%</button><button class="lb-btn" id="lbZoomIn" type="button">+</button><button class="lb-btn" id="lbClose" type="button">关闭 (ESC)</button></div></div>
+  <div class="lb-stage" id="lbStage"><img id="lbImg" src="" alt=""></div>
+</div>

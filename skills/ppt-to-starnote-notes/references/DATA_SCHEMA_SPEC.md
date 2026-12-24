@@ -1,4 +1,4 @@
-# course ppt v5 数据与配置规范（按需参考 · 100% 兼容 v4.5）
+# course ppt v6 数据与配置规范（按需参考 · 100% 兼容 v4.5/v5）
 
 > 分片写手核心写作规则、三层高亮语法与习题/配图铁律见 [WORKER_PROMPT_SPEC.md](WORKER_PROMPT_SPEC.md)（本文件提供完整字段契约、`course_config.json` 与 `appendix.syllabus_outline` 参考，供全书配置及主会话核对使用）。
 
@@ -44,9 +44,10 @@
 - **`KP` 必填**：`kp_id`（`"4.1.1"`）、`kp_title`、`ppt_source`（**优先渲染在页码徽标中**，一律写原 PPT 简称 + 该文件内部真实页码如 `"L4-2 P3–P10"`，禁跨文件累加）、`source_slides`（原 PPT 内部真实整数页码 `list[int]`）、`exam_level`（`"core"`/`"exam"`/`""`），以及至少一项内容体。
 - **`KP` 内容体（按认知闭环渲染）**：
   1. `definition`（`str | list[str]`）：直出首段导语，不套 `核心定义` 固定标签；
-  2. `mechanism`（`str | list[str]`）+ 可选 `mechanism_title`：与 `definition` 并存或设标题时显示小标题（默认 `原理与要点`）；
-  3. `steps`（`list[str | dict]`，`{"title", "desc"}`）+ 可选 `steps_title`（默认 `执行步骤`）：仅用于严格先后流程；
-  4. `formulas`（`list[str]`）、`code`（`str | {"title", "code", "notes"}`）、`fields`（`list[{"name", "size_or_type", "meaning"}]`）、`tables`（`list[{"title", "headers", "rows"}]`）；
+  2. `mechanism`（`str | list[str | {"title", "text", "code"}]`）+ 可选 `mechanism_title`：每条要点可直接挂内联 `code` 实现「讲解紧跟代码」；
+  3. `steps`（`list[str | {"title", "desc", "code"}]`）+ 可选 `steps_title`（默认 `执行步骤`）：每一步可直接挂内联 `code`；
+  4. `blocks`（可选 `list[dict]`）：有序图文代码混排流（`type`: `"heading"`/`"text"`/`"code"`/`"table"`/`"formula"`/`"image"`/`"callout"`/`"pitfall"`），用于复杂编码章节自由交替讲解与代码；
+  5. `formulas`（`list[str]`）、`code`（`str | {"title", "code", "notes", "after"} | list[dict | str]`，支持 `"after": "mechanism:0"` / `"steps:1"` 锚定紧跟对应要点）、`fields`（`list[{"name", "size_or_type", "meaning"}]`）、`tables`（`list[{"title", "headers", "rows"}]`）；
   5. `examples`（`list[str]`）：纯叙述举例（非习题）；
   6. `pitfalls`（`list[str]`）：简短避坑提醒；
   7. `callouts`（`list[{"style": "exam"|"tip"|"warn"|"note", "heading": "...", "content": str|list[str]}]`）：专题点拨，勿与 `pitfalls` 重复；

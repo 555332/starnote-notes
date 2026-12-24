@@ -40,6 +40,7 @@ KP_BODY_FIELDS: Tuple[str, ...] = (
     "definition",
     "mechanism",
     "steps",
+    "blocks",
     "tables",
     "formulas",
     "code",

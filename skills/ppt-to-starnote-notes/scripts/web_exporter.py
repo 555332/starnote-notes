@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Unified HTML/CSS/JS renderer facade for course ppt v5 (PDF-First + Interactive Offline Quiz Web).
+Unified HTML/CSS/JS renderer facade for course ppt v6 (PDF-First + Interactive Offline Quiz Web).
 
 Re-exports the complete v4 public helper API from `scripts/_core/` for 100% backward
 compatibility, and supports standalone `--verify <html_file>` CLI verification.
@@ -69,7 +69,7 @@ setup_win32_utf8_stdio()
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Unified HTML/CSS/JS renderer & verifier for course ppt v5 (usually invoked by doc_compiler.py)."
+        description="Unified HTML/CSS/JS renderer & verifier for course ppt v6 (usually invoked by doc_compiler.py)."
     )
     parser.add_argument("--verify", metavar="HTML_FILE", default="", help="Verify an exported web HTML file for broken images/anchors and duplicate DOM IDs.")
     args = parser.parse_args()

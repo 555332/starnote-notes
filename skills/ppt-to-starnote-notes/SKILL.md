@@ -1,18 +1,20 @@
 ---
 name: ppt-to-starnote-notes
 description: >-
-  Unified flagship course ppt v5 compiler (100% compatible with v4.5 CLI/JSON): converts multi-file
-  course PPTX/PPT/PDF decks into Portrait A4 StarNote study PDFs (native python-pptx speaker notes,
-  exact run styles & lossless media, PyMuPDF vector diagram clustering, 100% offline LaTeX-to-MathML
-  Core, declarative inline svg_spec diagrams with anti-redundancy lint, L1-open/L2-collapsed native
-  /Outlines) plus an interactive offline quiz web app (--web: blind-quiz, localStorage mastery &
-  wrong-question bank, filters, shortcuts, dark mode + forced-light print) or optional Word (--with-docx).
+  Unified flagship course ppt v6 compiler (100% compatible with v4.5/v5 CLI/JSON): converts multi-file
+  course PPTX/PPT/PDF decks into Portrait A4 StarNote study PDFs (multi-hue editorial palette,
+  knowledge-code interleaving, native python-pptx speaker notes, exact run styles & lossless media,
+  PyMuPDF vector diagram clustering, 100% offline LaTeX-to-MathML Core, declarative multi-hue inline
+  svg_spec diagrams with anti-redundancy lint, 6-signal core-focus engine, L1-open/L2-collapsed native
+  /Outlines) plus an interactive offline quiz web app (--web: 3-tier smart cloze, Core Focus Radar,
+  stone/ink code cards, MCQ picking, blind-quiz, localStorage mastery & wrong-question bank, filters,
+  shortcuts, dark mode + forced-light print) or optional Word (--with-docx).
   Use when organizing course slides, PPTX/PPTs, or lecture PDFs into structured study notes or review docs.
 ---
 
-# course ppt v5
+# course ppt v6
 
-统一旗舰版课程课件笔记编排器（基于 v4.5 底座 100% 兼容旧 CLI/JSON，融合原生 PPTX 解析、PDF 矢量图聚类、100% 离线 LaTeX→MathML Core、声明式内联 SVG 辅助图及反冗余告警、以及交互式离线刷题网页版）。默认产出**森绿学术讲义风格 Portrait A4 StarNote PDF**（`15mm 14mm 16mm 14mm`），按需附单文件离线交互刷题网页版（`--web`）、速查小册子（`--cheatsheet`）、按章拆分（`--split-chapters`）或 Word（`--with-docx`）。
+统一旗舰版课程课件笔记编排器（基于 v4.5/v5 底座 100% 兼容旧 CLI/JSON，升级为**多色系学术讲义配色**、**知识与代码紧邻交替编排**、**六维信号核心重点词识别引擎（`focus_engine.py`）**、三档智能背诵遮罩与核心词雷达、原生 PPTX 解析、PDF 矢量图聚类、100% 离线 LaTeX→MathML Core、声明式内联 SVG 辅助图及反冗余告警、以及交互式离线刷题网页版）。默认产出**多色系学术讲义风格 Portrait A4 StarNote PDF**（`15mm 14mm 16mm 14mm`），按需附单文件离线交互刷题网页版（`--web`）、速查小册子（`--cheatsheet`）、按章拆分（`--split-chapters`）或 Word（`--with-docx`）。
 
 ## 脚本与分层参考索引
 
@@ -21,7 +23,7 @@ description: >-
 - `scripts/schema_validator.py` — JSON 结构、配图安全路径、页码溯源、习题身份标签/解析、强调密度、`teacher_notes`/`teacher_hint`、**`aux_figures[].svg_spec` 结构校验 + 反“复述正文/对比表”与节点过胖 `[WARN]` 告警**及禁用词校验（`--all` 自动连带校验 `course_config.json` 与 `syllabus_outline` 目标引用；并发单分片支持 `--no-state`）
 - `scripts/doc_compiler.py` — **PDF-First 主编译器**（Edge/Chrome Headless 打印 A4 PDF + **100% 离线 MathML Core + 无限缩放内联 SVG** + PyMuPDF 写入 2/3 级 `/Outlines`（L1 展开、L2 折叠、X=0 精确定位）与两阶段大纲页码 `[[PG:...]]`，支持 `--web` / `--external-assets` / `--outline-depth auto|2|3` / `--with-global-summary` / `--cheatsheet` / `--split-chapters` / `--only-chapter` / `--with-docx` / `--pdf-img-max-w` / `--pdf-img-quality` / `--verify`）
 - `scripts/web_exporter.py` — 统一 HTML/CSS/JS 排版核心（单次模板替换、全局唯一 CSS-safe DOM ID、跨章考点互跳、**盲刷自测 / `localStorage` 掌握度与错题本 / 多维筛选 / 快捷键 `j`/`k`/`Space`/`m`/`w`/`/` / 暗黑切换 + 打印强制浅色**、外链 CDN 零容忍校验 `--verify`）
-- `scripts/plot_style.py` — 历史 Matplotlib 自绘辅助图兼容工具与 `make_check_sheet()`（新流程优先直接用 `aux_figures[].svg_spec` 声明式内联 SVG；内部共享模块位于 `scripts/_core/`：`pptx_native.py`、`svg_diagrams.py`、`rich_text.py`、`web_template.py`、`web_render.py`、`pdf_outline.py`、`docx_export.py`、`imaging.py`、`ppt_convert.py`、`schema_spec.py`、`state_io.py`）
+- `scripts/plot_style.py` — 历史 Matplotlib 自绘辅助图兼容工具与 `make_check_sheet()`（新流程优先直接用 `aux_figures[].svg_spec` 声明式内联 SVG；内部共享模块位于 `scripts/_core/`：`pptx_native.py`、`focus_engine.py`、`svg_diagrams.py`、`rich_text.py`、`web_template.py`、`web_render.py`、`pdf_outline.py`、`docx_export.py`、`imaging.py`、`ppt_convert.py`、`schema_spec.py`、`state_io.py`）
 - **分层按需参考**：
   - [WORKER_PROMPT_SPEC.md](references/WORKER_PROMPT_SPEC.md) — **分片子智能体唯一必读**（写作铁律、最小 JSON 骨架、讲师备注、LaTeX 公式、`svg_spec` 反冗余规则、高亮/习题/配图规范与精简回执）
   - [DATA_SCHEMA_SPEC.md](references/DATA_SCHEMA_SPEC.md) — **按需读取**：完整字段表、`svg_spec`、`teacher_notes`、`course_config.json` 与 `appendix.syllabus_outline`
@@ -36,7 +38,7 @@ description: >-
 
 1. **全量覆盖 + 考纲标注 + 细粒度拆分**：非大纲 PPT 内容绝不删减；`exam_level` 区分 `"core"`/`"exam"`/`""`，大纲点名原题设 `syllabus_named: true`；每份核心课件拆 2–5 个 KP；**原生 `.pptx` 的 `!NOTE:` 讲师备注必须提炼入 `kp.teacher_notes` 或 `ex.teacher_hint`**。
 2. **精选原图就近居中 + 辅助图反冗余硬规则**：纯文字页不截图；正文 100% 全宽，原图用 `after` 居中嵌于语义块正下方；仅难懂且无原图时使用 `aux_figures[].svg_spec`（`caption` 须含 `"非原图"`），**严禁把正文段落塞进辅助图复述、严禁画 `compare_table` 代替原生 HTML `tables`（对比一律用 `tables`），仅在表达空间拓扑/分层架构/时序流向/因果流程时绘制（优先 `flow` / `architecture` / `timeline`），且节点只放简短角色/动作/协议标签**。
-3. **大白话讲解 + 离线 LaTeX→MathML + 三层克制高亮**：默认采用**零基础大白话讲解**（先 1 句生活类比说透本质与痛点，再挂标准考试术语；核心代码拆段配逐行大白话注释与报错避坑）。数学公式直接写 LaTeX（行内 `$...$` / 独立 `$$...$$`），编译器 100% 离线转为原生 MathML Core。`++下划线++` 为主力，`**加粗**` 同词 `<= 10` 次/章，`==标红==` `<= 1.2` 处/千字且少于下划线；按 `definition → mechanism → steps → formulas/code/fields/tables → examples → pitfalls → callouts → teacher_notes → exercises/exercise_refs` 排布，禁块级 Markdown、反引号与偷懒词（`见PPT`/`同上`/`略。`）。
+3. **大白话讲解 + 知识与代码紧邻衔接 + 离线 LaTeX→MathML + 三层克制高亮**：默认采用**零基础大白话讲解**（先 1 句生活类比说透本质与痛点，再挂标准考试术语；**涉及代码的知识点严禁把所有代码堆到最后一起讲**，必须按「讲一个概念/步骤 → 紧跟该段代码与注释」交替编排，优先写进 `mechanism[i].code`、`steps[i].code`、`code: [{..., "after": "mechanism:0"}]` 或有序 `blocks`）。数学公式直接写 LaTeX（行内 `$...$` / 独立 `$$...$$`），编译器 100% 离线转为原生 MathML Core。`++下划线++` 为主力，`**加粗**` 同词 `<= 10` 次/章，`==标红==` `<= 1.2` 处/千字且少于下划线；按 `definition → mechanism(+inline code) → steps(+inline code) → blocks → formulas/code/fields/tables → examples → pitfalls → callouts → teacher_notes → exercises/exercise_refs` 排布，禁块级 Markdown、反引号与偷懒词（`见PPT`/`同上`/`略。`）。
 4. **原题就地 + 每节每章模拟题 + 身份标注与考点快跳**：
    - 全书所有题目必须在 `type`/`number` 醒目标出 **`【原题·PPT】`/`【原题·题库】`/`【原题·老师问答】`** 或 **`【模拟题·加强理解】`/`【模拟题·章末巩固】`/`【模拟题·全真模拟卷】`**（亦兼容显式 `origin` 枚举）；
    - PPT 原题就地写 `kp.exercises`（纯文字题 `figures: []`），大纲点名教材题记入 `exercise_refs`（禁编造题干答案）；
@@ -63,6 +65,7 @@ python "<SKILL_DIR>/scripts/prep_slides.py" --workspace . [--chapters 1-4] [--as
 - **≥ 2 分片或 > 40 页（强制隔离）**：
   - **主会话禁令**：**严禁**读取 `raw_slides/*.json`、全量 `shards/*.txt` 或批量查看 `review_sheets/*`；主会话**只读** `.tmp/notes_build/shards/manifest.json`。
   - **派发 Worker**：并发 **≤ 4**（默认推荐 3–4 路；若遇平台限流则降回 2）调 `invoke_subagent`（1 分片 1 Worker），**必须**传 `TypeName="self"` 且 **`Model="flash"`**（1× 原价、沿用 Flash 模型，严禁 `define_subagent` 与 `Model="pro"`）。要求 Worker 仅读 `<SKILL_DIR>/references/WORKER_PROMPT_SPEC.md` + 自身 1 份 `text_file` + 自身 `review_sheets`（+ 对应大纲片段），写出 `.tmp/notes_build/chapters/<shard_id>.json`，运行 `python "<SKILL_DIR>/scripts/schema_validator.py" --workspace . --no-state "<json_path>"`，**仅返回精简回执**。
+  - **与外部路由/审批协同（零冲突边界）**：写 `/plan` 审批卡时直接标明执行轨为「按阶段 2 派发多路内置 `self` + `flash`（1 分片 1 Worker，并发 ≤ 4）」，**严禁升级为 `/swarm`**（分片无跨章对话需求，避免经理/监工管理开销）；审批后若外部轻执行钩子（如 `agy-cmd`）提示“仅派 1 次子智能体”，仅单分片 ≤ 30 页可遵循，**≥ 2 分片或 > 40 页必须以本节「1 分片 1 个 `flash`」隔离要求为准**，禁把多章硬塞进单个子智能体。
 
 ### 阶段 3：辅助图巡检（按需）
 优先使用声明式 `aux_figures[].svg_spec`（校验阶段自动检测节点过胖与 `compare_table` 滥用并输出 `[WARN]`）；仅当仍有历史 Matplotlib PNG 辅助图时，用 `plot_style.make_check_sheet()` 生成 `.tmp/notes_build/aux_audit_01.png` 核查。

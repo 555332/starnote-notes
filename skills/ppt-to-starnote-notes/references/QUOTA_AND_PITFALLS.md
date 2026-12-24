@@ -1,4 +1,4 @@
-# 省流上下文隔离与工程避坑速查（course ppt v5）
+# 省流上下文隔离与工程避坑速查（course ppt v6）
 
 > 本文档供按需查阅上下文优化清单、Matplotlib 绘图防重叠与 PDF/Web 排障细节；主流程见 [SKILL.md](../SKILL.md)，写作规范见 [WORKER_PROMPT_SPEC.md](WORKER_PROMPT_SPEC.md)。
 

@@ -157,7 +157,7 @@ def render_html_to_pdf_via_browser(
         toc_entries = _resolve_outline_destinations_fitz(doc, outline_spec, token_locations=locs)
         if toc_entries:
             doc.set_toc(toc_entries, collapse=2)
-        doc.set_metadata({"title": header_title, "author": author, "subject": "course ppt v6 StarNote 复习笔记（MathML · 内联 SVG · 原生分层书签）"})
+        doc.set_metadata({"title": header_title, "author": author, "subject": "course ppt v6.5 StarNote 复习笔记（MathML · 内联 SVG · 原生分层书签）"})
         doc.xref_set_key(doc.pdf_catalog(), "PageMode", "/UseOutlines")
         doc.save(str(out_pdf), deflate=True, garbage=1)
         total_pages, max_depth = len(doc), max((int(e[0]) for e in toc_entries), default=0)

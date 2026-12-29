@@ -5,6 +5,7 @@
 ## 1. 覆盖与拆分
 - **100% 覆盖**：非考纲 PPT 内容、推导、命令、`Q:` 题与例题全量讲透；`exam_level` 设 `"core"`/`"exam"`/`""`（非考纲留空照常讲清），大纲点名题设 `syllabus_named: true`。
 - **细粒度与原 PPT 真实页码**：核心 PDF 拆 **2–5 KP**，禁揉成粗 KP；`ppt_source`（及习题可选 `ppt_source`）与 `source_slides` **一律填该份原 PPT 内部真实页码**（多文件章写明简称如 `"L4-2 P4–P10"`，**严禁跨文件累加全章页码**，多文件分片勿填顶层 `total_slides`）；章首禁综述（有大纲仅首片填 `syllabus_card`）。
+- **超 156 页大章多片对齐**：若分片文本顶部出现 `!SHARD_SPAN:` / `!CHAPTER_OUTLINE:`，须严格按章节骨架对齐 `sec_id` 与递增 `kp_id`；若某超大节跨越前后两片，前后片必须沿用完全相同的 `sec_id`（`doc_compiler.py` 会自动同节合并），且该节 `sec.exercises` 仅放于收尾该节的分片中以免重复出题；`syllabus_card` 仍仅首片填写。
 
 ## 2. 最小 JSON 骨架
 ```json
@@ -53,7 +54,11 @@
 - **教材题（`exercise_refs`）**：仅记题号/出处/大纲提示，**禁编造题干答案**。
 - **配图与反冗余硬规则**：结合 `!FIG: (WxH)` 与审阅图筛选，纯文字页不截图；所有 `file` 必须为工作区相对路径（禁绝对路径与 `..`）；正文全宽，图居中放块下方，优先 `after` 锚定完整块（`"definition"`/`"mechanism"`/`"steps"`/`"fields"`/`"tables:0"`），长要点各配图再用 `"mechanism:0"`；仅难懂且无原图时使用 `aux_figures[].svg_spec` 内联矢量图（免传 `file`，`caption` 须含 `"非原图"`），**严禁把正文段落塞进辅助图复述、严禁画 `compare_table` 代替原生 HTML `tables`，优先 `flow`/`architecture`/`timeline` 且节点只放简短角色/动作/协议标签（节点过胖会触发 `[WARN]`）**。
 
-## 5. 自检与精简回执
+## 5. 省流防返工与自检回执
+- **首轮并行一次读齐（锁死前缀缓存 + 长分片防截断）**：第 1 轮**单次并发** `read_file` 一次读完 `WORKER_PROMPT_SPEC.md`（若未读）、`shards/<shard_id>.txt`、补充材料（若有）与本片全部 `review_sheets/*.jpg`，使后续 `write_file`、`schema_validator.py` 与批量修正 100% 命中前缀缓存，**严禁每轮只读 1 张图**。注意 `read_file` 单次上限为 800 行或 45 KiB：若派单提示 `text_lines > 800` / `text_bytes > 45000`（常见于 100–156 页整章分片）或返回出现截断，第 1 轮即并发发出分段读取（`StartLine=1, EndLine=800`、`StartLine=801, EndLine=1600` 等），**严禁漏掉 800 行之后的尾页课件**。
+- **首轮零返工类型与密度红线**：`kp.formulas`/`pitfalls`/`examples` 严格填 `list[str]`（禁写 dict）；顶层 `uncertainties` 严格填 `list[{"location","issue","note"}]`（禁写裸字符串）；首轮即收紧高亮（同词 `**加粗**` ≤ 8 次/片、解析区少用或不用 `==标红==`），力争 **1 次通过校验**。
+- **高水位一次批量修清**：写出大 JSON 后上下文已达 80k–140k 高水位；若校验出现多条 Error/WARN，**必须合并为单次 `edit_file(Edits=[...])` 一次性全部修清再复验**，严禁逐条分 3–4 轮反复修改（注：后半片 `mock_exercises.related_kp` 指向同章前半片已存在 `kp_id` 的跨片 WARN 属正常现象，无需修改）。
+
 ```bash
 python "<SKILL_DIR>/scripts/schema_validator.py" --workspace . --no-state "<json_path>"
 ```

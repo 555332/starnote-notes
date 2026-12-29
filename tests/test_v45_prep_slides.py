@@ -321,3 +321,102 @@ def test_safe_path_handling_and_user_chapters_dir(prep_mod, tmp_path: Path):
     tiny_img = Image.new("RGB", (100, 20), (255, 255, 255))
     cropped, theme = prep_mod.smart_crop_slide(tiny_img)
     assert cropped.height > 0 and cropped.width > 0
+
+
+def test_whole_chapter_under_156_pages_stays_single_shard_even_above_4_files(prep_mod):
+    docs = [
+        {
+            "file": f"01_{i}.pdf",
+            "pages": 26,
+            "slides": [{"page": p, "text": f"Topic {i}.{p}\nBody detail {p}"} for p in range(1, 27)],
+        }
+        for i in range(1, 7)
+    ]
+    shards = prep_mod.split_chapter_into_shards(docs)
+    assert len(shards) == 1, f"156 pages across 6 files must stay 1 shard by default, got {len(shards)}"
+    assert sum(d["pages"] for d in shards[0]) == 156
+
+    capped = prep_mod.split_chapter_into_shards(docs, max_pdfs=2)
+    assert len(capped) == 3, f"Explicit max_pdfs=2 across 6 files must yield 3 shards, got {len(capped)}"
+
+
+def test_multi_file_over_156_pages_balanced_dp(prep_mod):
+    counts = [45, 45, 45, 20, 25]
+    docs = [
+        {
+            "file": f"02_{idx}.pdf",
+            "pages": cnt,
+            "slides": [{"page": p, "text": f"File {idx} Slide {p}\nContent {p}"} for p in range(1, cnt + 1)],
+        }
+        for idx, cnt in enumerate(counts, 1)
+    ]
+    shards = prep_mod.split_chapter_into_shards(docs)
+    shard_pages = [sum(d["pages"] for d in sh) for sh in shards]
+    assert shard_pages == [90, 90], f"Expected balanced DP [90, 90], got {shard_pages}"
+
+
+def test_single_file_balanced_section_snapping_and_chapter_outline(prep_mod, tmp_path: Path):
+    # 1) Uniform 160-slide deck -> exact balanced [80, 80]
+    uniform_doc = {
+        "file": "01_uniform.pdf",
+        "pages": 160,
+        "slides": [
+            {
+                "page": p,
+                "text": f"Chapter 1 Topic {p}\nDetailed explanation line for slide {p}.\nFormula F({p}) = {p * 2}",
+            }
+            for p in range(1, 161)
+        ],
+    }
+    u_shards = prep_mod.split_chapter_into_shards([uniform_doc])
+    assert [sh[0]["pages"] for sh in u_shards] == [80, 80]
+
+    # 2) 180-slide deck with animation build at slide 90->91 and explicit section start at slide 96
+    slides_180 = []
+    for p in range(1, 181):
+        if p == 90:
+            txt = "90号动画主题\n第一行要点内容\n第二行要点内容"
+        elif p == 91:
+            txt = "90号动画主题\n第一行要点内容\n第二行要点内容\n第三行动画增量补充"
+        elif p == 96:
+            txt = "1.3 路由选择算法\n距离向量与链路状态核心对比\n动态路由协议收敛流程"
+        else:
+            txt = f"主题 {p}\n详细概念讲解内容第 {p} 页\n核心结论与公式推导第 {p} 条"
+        slides_180.append({"page": p, "text": txt})
+
+    doc_180 = {"file": "01_snapping.pdf", "pages": 180, "slides": slides_180}
+    snapped_shards = prep_mod.split_chapter_into_shards([doc_180])
+    assert [sh[0]["pages"] for sh in snapped_shards] == [95, 85], (
+        f"Expected section-snapped split [95, 85] avoiding 90->91 animation build, got {[sh[0]['pages'] for sh in snapped_shards]}"
+    )
+
+    outline = prep_mod.extract_chapter_outline_hints([doc_180])
+    shard2_txt, _ = prep_mod.build_compact_shard_text(
+        snapped_shards[1],
+        tmp_path,
+        shard_idx=1,
+        shard_total=2,
+        chapter_outline=outline,
+    )
+    assert "!SHARD_SPAN: 第 2/2 片" in shard2_txt
+    assert "!CHAPTER_OUTLINE:" in shard2_txt
+    assert "1.3 路由选择算法" in shard2_txt
+
+
+def test_cli_default_85_page_pdf_stays_single_shard(tmp_path: Path):
+    ws = tmp_path / "default_85_ws"
+    ws.mkdir()
+    make_oversized_pdf(ws / "01_deck85.pdf", num_pages=85)
+
+    res = run_cli(PREP_SCRIPT, ["--workspace", str(ws), "--assets-mode", "curated"])
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+    manifest = json.loads(
+        (ws / ".tmp" / "notes_build" / "shards" / "manifest.json").read_text(encoding="utf-8")
+    )
+    ch1 = manifest["chapters"]["1"]
+    assert ch1["total_pages"] == 85
+    assert ch1["shard_count"] == 1
+    assert ch1["shards"][0]["shard_id"] == "ch01"
+    assert ch1["shards"][0]["text_lines"] >= 85
+    assert (ws / ".tmp" / "notes_build" / "shards" / "ch01.txt").is_file()

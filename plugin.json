@@ -1,12 +1,12 @@
 {
   "name": "starnote-notes",
-  "displayName": "course ppt v6",
-  "version": "6.0.0",
-  "description": "Unified flagship course ppt v6 compiler: 100% backward-compatible with v4.5/v5 CLI/JSON, integrating native python-pptx extraction (speaker notes, exact run styles, tables, lossless media), PyMuPDF vector diagram clustering, 100% offline LaTeX-to-MathML Core math, declarative multi-hue inline svg_spec diagrams with anti-redundancy lint, knowledge-code interleaving, 6-signal core-focus highlight intelligence (3-tier smart cloze & Core Focus Radar), Portrait A4 StarNote PDF (L1-open/L2-collapsed /Outlines), and interactive offline quiz web app (multi-hue editorial palette, stone/ink code toggle, MCQ picking, blind-quiz, localStorage mastery & wrong-question bank, filters, shortcuts, dark/print-light).",
+  "displayName": "course ppt v6.5",
+  "version": "6.5.0",
+  "description": "Unified flagship course ppt v6.5 compiler: 100% backward-compatible with v4.5/v5/v6 CLI/JSON, integrating native python-pptx extraction (speaker notes, exact run styles, tables, lossless media), PyMuPDF vector diagram clustering, 100% offline LaTeX-to-MathML Core math, declarative multi-hue inline svg_spec diagrams with anti-redundancy lint, knowledge-code interleaving, 6-signal core-focus highlight intelligence (3-tier smart cloze & Core Focus Radar), Portrait A4 StarNote PDF (L1-open/L2-collapsed /Outlines), interactive offline quiz web app (multi-hue editorial palette, stone/ink code toggle, MCQ picking, blind-quiz, localStorage mastery & wrong-question bank, filters, shortcuts, dark/print-light), NotebookLM/Gemini per-chapter Markdown export (--notebooklm), and 156-page whole-chapter cache-locked sharding with semantic section-boundary snapping.",
   "logo": "assets/logo.svg",
   "author": "wenle",
   "suggestedPrompts": [
-    "用 course ppt v6 把当前文件夹里的课程 PPTX/PPT/PDF 整理成 StarNote A4 复习笔记和离线刷题网页",
+    "用 course ppt v6.5 把当前文件夹里的课程 PPTX/PPT/PDF 整理成 StarNote A4 复习笔记和离线刷题网页",
     "校验 chapters/ 下的笔记 JSON（含 svg_spec 辅助图规则与 LaTeX 公式）并重新编译带三级书签的 A4 PDF",
     "只对当前课件执行 --index-only 扫描，列出章节、页数和讲师备注情况"
   ]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PDF-first course ppt v6 StarNote Portrait A4 .pdf (Chrome/Edge + PyMuPDF 2/3-level /Outlines),
+PDF-first course ppt v6.5 StarNote Portrait A4 .pdf (Chrome/Edge + PyMuPDF 2/3-level /Outlines),
 offline interactive WebP HTML (--web), and optional Word .docx (--with-docx) compiler.
 """
 
@@ -26,6 +26,10 @@ from _core.docx_export import (  # noqa: E402,F401
     write_uncertainties_docx,
 )
 from _core.imaging import load_pil_font  # noqa: E402
+from _core.notebooklm_export import (  # noqa: E402,F401
+    export_notebooklm_markdown,
+    verify_notebooklm_output,
+)
 from _core.pdf_outline import (  # noqa: E402,F401
     PAGE_H_PT,
     PAGE_W_PT,
@@ -95,7 +99,7 @@ def load_course_config(
     course_name = course_name_arg or cfg.get("course_name") or (workspace.name if workspace.name not in (".", "") else "课程")
     cfg["course_name"] = course_name
     cfg["subtitle"] = cfg.get("subtitle") or "StarNote 精选配图 · 重点高亮 · 教练合一复习笔记"
-    cfg["author"] = cfg.get("author") or "course ppt v6"
+    cfg["author"] = cfg.get("author") or "course ppt v6.5"
     cfg["out_prefix"] = out_prefix_arg or cfg.get("out_prefix") or f"{course_name}复习笔记"
     cfg["six_dim_index"] = cfg.get("six_dim_index") or DEFAULT_SIX_DIM_INDEX
     cfg["appendix"] = cfg.get("appendix") if isinstance(cfg.get("appendix"), dict) else {}
@@ -437,6 +441,8 @@ def main() -> int:
     parser.add_argument("--only-chapter", type=int, default=None)
     parser.add_argument("--cheatsheet", action="store_true")
     parser.add_argument("--split-chapters", action="store_true")
+    parser.add_argument("--notebooklm", action="store_true")
+    parser.add_argument("--notebooklm-dir", default="")
     parser.add_argument("--web", action="store_true")
     parser.add_argument("--single-file", action="store_true")
     parser.add_argument("--external-assets", action="store_true")
@@ -454,7 +460,7 @@ def main() -> int:
 
     if not args.no_pdf:
         if args.engine == "qt":
-            raise RuntimeError("course ppt v6 已全面采用 Chrome/Edge + PyMuPDF HTML PDF 引擎（原生 MathML + 内联 SVG + 0ms @page 页眉页脚），请使用 --engine auto 或 --engine html。")
+            raise RuntimeError("course ppt v6.5 已全面采用 Chrome/Edge + PyMuPDF HTML PDF 引擎（原生 MathML + 内联 SVG + 0ms @page 页眉页脚），请使用 --engine auto 或 --engine html。")
         if fitz is None or find_headless_browser() is None:
             raise RuntimeError("缺少 PDF 渲染依赖：请确保已安装 PyMuPDF 与本机 Chrome/Edge，或传 --no-pdf --web 仅生成网页版。")
 
@@ -474,6 +480,7 @@ def main() -> int:
     verify_docx: List[Path] = []
     verify_pdf: List[Tuple[Path, bool, int, Optional[Path]]] = []
     verify_web: List[Tuple[Path, List[str]]] = []
+    verify_nb: List[Path] = []
     web_mod = _load_web_exporter()
 
     def _compile_pdf(
@@ -521,6 +528,12 @@ def main() -> int:
             wr = web_mod.export_web_reader(chapters=chapters, summaries=summaries, cfg=cfg, workspace=workspace, out_prefix=f"preview_{ch_tag}", out_dir=meta_dir, single_file=want_single_file, outline_depth=args.outline_depth)
             verify_web.append((wr["html_path"], wr.get("missing_images", [])))
             compiled_records[f"preview_{ch_tag}_web"] = str(wr["html_path"])
+        if args.notebooklm:
+            nb_dir = Path(args.notebooklm_dir).resolve() if args.notebooklm_dir else (meta_dir / f"preview_{ch_tag}_notebooklm")
+            nbr = export_notebooklm_markdown(chapters=chapters, cfg=cfg, out_dir=nb_dir, include_index=False, include_appendix=False)
+            verify_nb.extend(nbr["files"])
+            compiled_records[f"preview_{ch_tag}_notebooklm"] = str(nb_dir)
+            print(f"[NOTEBOOKLM] 单章预览导出完成：{len(nbr['files'])} 份 .md -> {nb_dir}")
     else:
         if want_docx:
             main_docx, unc_docx = workspace / f"{cfg['out_prefix']}.docx", workspace / "待确认与遗漏清单.docx"
@@ -556,6 +569,12 @@ def main() -> int:
             compiled_records["web_html"] = wr["html_path"].name
             if not want_single_file:
                 compiled_records["web_res_dir"] = wr["res_dir"].name
+        if args.notebooklm:
+            nb_dir = Path(args.notebooklm_dir).resolve() if args.notebooklm_dir else (workspace / f"{cfg['out_prefix']}_NotebookLM")
+            nbr = export_notebooklm_markdown(chapters=chapters, cfg=cfg, out_dir=nb_dir, include_index=True, include_appendix=True)
+            verify_nb.extend(nbr["files"])
+            compiled_records["notebooklm_dir"] = rel_to_workspace(nb_dir, workspace)
+            print(f"[NOTEBOOKLM] 已生成：{rel_to_workspace(nb_dir, workspace)}（{len(nbr['files'])} 份 .md，{nbr['kps']} 知识点，{nbr['orig_exercises']} 原题 / {nbr['mock_exercises']} 模拟）")
 
     update_compiled_state(meta_dir, compiled_records)
 
@@ -569,12 +588,15 @@ def main() -> int:
             if miss_imgs:
                 all_errs.append(f"{wp.name}: 存在 {len(miss_imgs)} 张源文件缺失的图片 -> {miss_imgs[:5]}")
             all_errs.extend(web_mod.verify_web_output(wp))
+        if verify_nb:
+            all_errs.extend(verify_notebooklm_output(verify_nb))
         if all_errs:
             print(f"[VERIFY FAIL] 发现 {len(all_errs)} 项问题：")
             for idx, err in enumerate(all_errs, 1):
                 print(f"  {idx:02d}. {err}")
             return 1
-        print(f"[VERIFY PASS] 全部校验通过！PDF={len(verify_pdf)} 份，DOCX={len(verify_docx)} 份，WEB={len(verify_web)} 份")
+        nb_part = f"，NotebookLM={len(verify_nb)} 份" if verify_nb else ""
+        print(f"[VERIFY PASS] 全部校验通过！PDF={len(verify_pdf)} 份，DOCX={len(verify_docx)} 份，WEB={len(verify_web)} 份{nb_part}")
     return 0
 
 

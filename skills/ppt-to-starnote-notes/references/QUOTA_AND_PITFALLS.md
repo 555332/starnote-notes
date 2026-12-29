@@ -1,4 +1,4 @@
-# 省流上下文隔离与工程避坑速查（course ppt v6）
+# 省流上下文隔离与工程避坑速查（course ppt v6.5）
 
 > 本文档供按需查阅上下文优化清单、Matplotlib 绘图防重叠与 PDF/Web 排障细节；主流程见 [SKILL.md](../SKILL.md)，写作规范见 [WORKER_PROMPT_SPEC.md](WORKER_PROMPT_SPEC.md)。
 
@@ -7,8 +7,8 @@
 ## 一、上下文与额度压降核心清单
 
 1. **子智能体分片隔离（最大降本点）**：
-   - `prep_slides.py` 自动按 `--shard-max-pdfs 4 --shard-max-pages 60` 将大章拆片（单份 PDF 超过 `--shard-max-pages` 时也会自动按页段拆片），在 `shards/manifest.json` 注册每个分片的 `shards/<shard_id>.txt` 与 `review_sheets/<shard_id>_sheet_*.jpg`；仅有 `.ppt`/`.pptx` 时支持 `--auto-convert-ppt` 自动转 PDF。
-   - **主会话绝不读取 `raw_slides/*.json`、全量分片文本或大批量审阅图**：仅读 `shards/manifest.json` 调度并发 `<= 4`（遇限流降回 `2`）的 Worker；每个 Worker 仅消费自己的 1 份紧凑文本 + 自己的审阅拼图，跑完 `--no-state` 校验后仅返回 5 行回执。
+   - `prep_slides.py` 默认按 `--shard-max-pages 156 --shard-max-pdfs 0` 调度：单章 `≤ 156` 页时整章合为 1 个分片交由 **1 个 Worker** 完整消化，最大化锁死前缀缓存命中并消除跨片加粗计数与 `related_kp` 漂移；仅单章超过 `156` 页时按最少片数均衡切分（多文件采用最小 `K` 均衡 DP 打包，单文件按小节语义边界自动吸附并避开动画展开/续页，同时注入 `!SHARD_SPAN:` 与 `!CHAPTER_OUTLINE:` 骨架头），在 `shards/manifest.json` 注册 `shards/<shard_id>.txt`（含 `text_lines`/`text_bytes`）与 `review_sheets/<shard_id>_sheet_*.jpg`；仅有 `.ppt`/`.pptx` 时支持 `--auto-convert-ppt` 自动转 PDF。
+   - **主会话绝不读取 `raw_slides/*.json`、全量分片文本或大批量审阅图**：仅读 `shards/manifest.json` 调度并发 `<= 4`（遇限流降回 `2`）的 Worker；每个 Worker 仅消费自己的 1 份紧凑文本 + 自己的审阅拼图，**首轮并发一次读齐输入（超 800 行 / 45 KB 长分片按 800 行分段并发一次读齐以锁死前缀缓存）、严格控好字段类型与高亮密度力争 1 次过检，若遇多条告警必须单次 `edit_file(Edits=[...])` 一次性批量修清**（避免写出大 JSON 后在 80k–140k 高水位上下文上多轮返工），跑完 `--no-state` 校验后仅返回 5 行回执。
 2. **紧凑分片文本与动画折页**：
    - `shards/chXXa.txt` 自动将同份 PDF 中“去除页码噪点后前页非空行是后页真子集、图片内容哈希/xref 为子集且不丢失 `!RED:`/`!UL:` 强调线索（同时保护单行章节分隔页）”的动画展开页折叠为 `[Pxx] (动画展开，完整见Pyy)`，仅保留去重后的 `!RED:`、`!UL:`、`!BOLD:` 与 `!FIG: path (WxH)`，体积较带缩进 `raw_slides/*.json` 降低 65–80%。
 3. **自适应 3×3 JPEG 审阅拼图**：

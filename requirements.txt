@@ -1,0 +1,10 @@
+# Core runtime dependencies for course ppt v6.5 (starnote-notes)
+pymupdf>=1.24.0
+python-pptx>=0.6.23
+Pillow>=10.0.0
+pypdf>=4.0.0
+
+# Optional: matplotlib auxiliary charts (scripts/plot_style.py) & test suite
+matplotlib>=3.8.0
+numpy>=1.26.0
+pytest>=8.0.0

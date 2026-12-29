@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Schema, image integrity, slide traceability, interleaved code-layout lint,
-exercise quality, and controlled-inline-emphasis validator for course ppt v6.
+exercise quality, and controlled-inline-emphasis validator for course ppt v6.5.
 """
 
 from __future__ import annotations
@@ -432,7 +432,7 @@ def update_build_state(meta_dir: Path, per_ch_status: Dict[int, Dict[str, Any]])
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate chapter JSON shards against course ppt v6 schema.")
+    parser = argparse.ArgumentParser(description="Validate chapter JSON shards against course ppt v6.5 schema.")
     parser.add_argument("files", nargs="*")
     parser.add_argument("--workspace", default=".")
     parser.add_argument("--meta-dir", default="")

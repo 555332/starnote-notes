@@ -1,4 +1,4 @@
-# course ppt v6 数据与配置规范（按需参考 · 100% 兼容 v4.5/v5）
+# course ppt v6.5 数据与配置规范（按需参考 · 100% 兼容 v4.5/v5/v6）
 
 > 分片写手核心写作规则、三层高亮语法与习题/配图铁律见 [WORKER_PROMPT_SPEC.md](WORKER_PROMPT_SPEC.md)（本文件提供完整字段契约、`course_config.json` 与 `appendix.syllabus_outline` 参考，供全书配置及主会话核对使用）。
 

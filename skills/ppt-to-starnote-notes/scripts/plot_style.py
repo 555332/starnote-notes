@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Legacy Matplotlib diagram helper & visual audit check-sheet builder for course ppt v6.
+Legacy Matplotlib diagram helper & visual audit check-sheet builder for course ppt v6.5.
 (New workflows prefer declarative inline `aux_figures[].svg_spec`.)
 """
 
@@ -274,7 +274,7 @@ def make_check_sheet(image_paths: Sequence[str | Path], out_path: str | Path, co
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Legacy Matplotlib helper & check-sheet builder for course ppt v6.")
+    p = argparse.ArgumentParser(description="Legacy Matplotlib helper & check-sheet builder for course ppt v6.5.")
     p.add_argument("--check-sheet", nargs="+", metavar="IMG", default=[])
     p.add_argument("--out", default="aux_audit.png")
     p.add_argument("--cols", type=int, default=3)

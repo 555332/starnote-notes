@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""PPTX/PPT/PDF slide preprocessor for course ppt v6 (PyMuPDF + python-pptx + parallel PIL pipeline)."""
+"""PPTX/PPT/PDF slide preprocessor for course ppt v6.5 (PyMuPDF + python-pptx + parallel PIL pipeline)."""
 
 from __future__ import annotations
 
@@ -550,28 +550,190 @@ def make_review_sheets(
     )
 
 
-def split_chapter_into_shards(raw_docs: List[Dict[str, Any]], max_pdfs: int = 4, max_pages: int = 60) -> List[List[Dict[str, Any]]]:
+_RE_SECTION_HDR = re.compile(
+    r"^\s*(?:"
+    r"(?:§\s*)?\d+\s*\.\s*\d+(?!\s*\.\s*\d)(?:\s|$|[、.．:：\-—])"
+    r"|第\s*[一二三四五六七八九十百\d]+\s*[节部分讲篇]\b"
+    r"|[一二三四五六七八九十]+[、.．]\s*\S"
+    r"|(?:Part|Section|Module)\s+[IVX\d]+\b"
+    r")",
+    re.I,
+)
+_RE_SUBSECTION_HDR = re.compile(r"^\s*\d+\.\d+\.\d+\b")
+_CONTINUATION_MARKERS = ("(续)", "（续）", "cont.", "continued", "(2)", "（2）", "（二）")
+_FOLLOWUP_PREFIXES = (
+    "例题", "例:", "例：", "例 ", "练习", "随堂练习", "思考题",
+    "q:", "q：", "question", "代码", "源码", "实验", "解析", "答案",
+)
+
+
+def _is_continuation_or_followup(title: str) -> bool:
+    s = (title or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    return any(m in low for m in _CONTINUATION_MARKERS) or any(low.startswith(p) for p in _FOLLOWUP_PREFIXES)
+
+
+def _is_section_divider_slide(
+    lines: List[str], prev_lines: List[str], next_lines: Optional[List[str]]
+) -> bool:
+    if not (1 <= len(lines) <= 2):
+        return False
+    if not (3 <= sum(len(x) for x in lines) <= 38):
+        return False
+    if _is_continuation_or_followup(lines[0]):
+        return False
+    if sum(len(x) for x in prev_lines) < 40:
+        return False
+    if next_lines is not None and set(lines) < set(next_lines):
+        return False
+    return True
+
+
+def _find_best_slide_cut(slides: Sequence[Dict[str, Any]], pos: int, ideal: int, min_c: int, max_c: int) -> int:
+    norm_cache: Dict[int, List[str]] = {}
+
+    def _lines(idx: int) -> List[str]:
+        if idx not in norm_cache:
+            norm_cache[idx] = _norm_slide_lines_for_folding(slides[idx].get("text") or "")
+        return norm_cache[idx]
+
+    best_c = ideal
+    best_key = (float("-inf"), -abs(ideal - ideal), -ideal)
+    n_slides = len(slides)
+    for c in range(min_c, max_c + 1):
+        score = -abs(c - ideal) * 1.0
+        prev_lines = _lines(c - 1)
+        curr_lines = _lines(c)
+        prev_title = prev_lines[0] if prev_lines else ""
+        curr_title = curr_lines[0] if curr_lines else ""
+
+        if curr_title and _RE_SECTION_HDR.match(curr_title):
+            score += 65.0
+        elif curr_title and _RE_SUBSECTION_HDR.match(curr_title):
+            score += 18.0
+        next_lines = _lines(c + 1) if c + 1 < n_slides else None
+        if _is_section_divider_slide(curr_lines, prev_lines, next_lines):
+            score += 45.0
+        if curr_title and prev_title and curr_title != prev_title:
+            score += 8.0
+
+        if len(prev_lines) >= 2 and set(prev_lines) < set(curr_lines):
+            score -= 130.0
+        if (curr_title and curr_title == prev_title) or _is_continuation_or_followup(curr_title):
+            score -= 80.0
+
+        key = (score, -abs(c - ideal), -c)
+        if key > best_key:
+            best_key = key
+            best_c = c
+    return best_c
+
+
+def _balanced_dp_pack_docs(
+    norm: List[Dict[str, Any]], k: int, pdf_cap: int, max_pages: int
+) -> Optional[List[List[Dict[str, Any]]]]:
+    m = len(norm)
+    pages = [int(d.get("pages", len(d.get("slides") or [])) or 0) for d in norm]
+    pref = [0] * (m + 1)
+    for i, p in enumerate(pages):
+        pref[i + 1] = pref[i] + p
+    target = pref[m] / float(k)
+
+    dp: List[List[float]] = [[float("inf")] * (m + 1) for _ in range(k + 1)]
+    prev_idx: List[List[int]] = [[-1] * (m + 1) for _ in range(k + 1)]
+    for j in range(1, m + 1):
+        if (pdf_cap == 0 or j <= pdf_cap) and (j == 1 or pref[j] <= max_pages):
+            dp[1][j] = (pref[j] - target) ** 2
+            prev_idx[1][j] = 0
+
+    for t in range(2, k + 1):
+        for j in range(t, m + 1):
+            for a in range(j - 1, t - 2, -1):
+                cnt = j - a
+                if pdf_cap > 0 and cnt > pdf_cap:
+                    break
+                seg_p = pref[j] - pref[a]
+                if cnt > 1 and seg_p > max_pages:
+                    break
+                if dp[t - 1][a] == float("inf"):
+                    continue
+                cost = dp[t - 1][a] + (seg_p - target) ** 2
+                if cost < dp[t][j]:
+                    dp[t][j] = cost
+                    prev_idx[t][j] = a
+
+    if dp[k][m] == float("inf"):
+        return None
+    slices: List[List[Dict[str, Any]]] = []
+    cur_j = m
+    for t in range(k, 0, -1):
+        a = prev_idx[t][cur_j]
+        if a < 0:
+            return None
+        slices.append(norm[a:cur_j])
+        cur_j = a
+    slices.reverse()
+    return slices
+
+
+def split_chapter_into_shards(raw_docs: List[Dict[str, Any]], max_pdfs: int = 0, max_pages: int = 156) -> List[List[Dict[str, Any]]]:
     if not raw_docs:
         return []
-    max_pdfs, max_pages, norm = max(1, int(max_pdfs)), max(1, int(max_pages)), []
+    pdf_cap = int(max_pdfs) if int(max_pdfs) > 0 else 0
+    max_pages = max(1, int(max_pages))
+    norm: List[Dict[str, Any]] = []
     for doc in raw_docs:
         slides, tot = list(doc.get("slides") or []), int(doc.get("pages", len(doc.get("slides") or [])) or 0)
         if len(slides) > max_pages:
-            for s in range(0, len(slides), max_pages):
-                ck = slides[s : s + max_pages]
-                norm.append({**doc, "slides": ck, "pages": len(ck), "page_range": [int(ck[0].get("page", s + 1)), int(ck[-1].get("page", s + len(ck)))], "source_pages_total": tot})
+            n_parts = (len(slides) + max_pages - 1) // max_pages
+            pos = 0
+            for rem_parts in range(n_parts, 1, -1):
+                rem_len = len(slides) - pos
+                min_c = max(pos + 1, len(slides) - (rem_parts - 1) * max_pages)
+                max_c = min(len(slides) - (rem_parts - 1), pos + max_pages)
+                ideal = min(max_c, max(min_c, pos + (rem_len + rem_parts // 2) // rem_parts))
+                cut = _find_best_slide_cut(slides, pos, ideal, min_c, max_c)
+                ck = slides[pos:cut]
+                norm.append({
+                    **doc,
+                    "slides": ck,
+                    "pages": len(ck),
+                    "page_range": [int(ck[0].get("page", pos + 1)), int(ck[-1].get("page", pos + len(ck)))],
+                    "source_pages_total": tot,
+                })
+                pos = cut
+            ck = slides[pos:]
+            norm.append({
+                **doc,
+                "slides": ck,
+                "pages": len(ck),
+                "page_range": [int(ck[0].get("page", pos + 1)), int(ck[-1].get("page", pos + len(ck)))],
+                "source_pages_total": tot,
+            })
         else:
             norm.append(doc)
-    shards, cur, cur_p = [], [], 0
+
+    greedy: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
+    cur_p = 0
     for d in norm:
         dp = int(d.get("pages", len(d.get("slides") or [])) or 0)
-        if cur and (len(cur) >= max_pdfs or cur_p + dp > max_pages):
-            shards.append(cur)
+        if cur and ((pdf_cap > 0 and len(cur) >= pdf_cap) or cur_p + dp > max_pages):
+            greedy.append(cur)
             cur, cur_p = [d], dp
         else:
             cur.append(d)
             cur_p += dp
-    return shards + ([cur] if cur else [])
+    if cur:
+        greedy.append(cur)
+
+    k = len(greedy)
+    if k <= 1 or len(norm) <= k or len(norm) > 120:
+        return greedy
+    balanced = _balanced_dp_pack_docs(norm, k, pdf_cap, max_pages)
+    return balanced if balanced is not None else greedy
 
 
 def _format_shard_id(ch_key: str, idx: int, total: int) -> str:
@@ -580,6 +742,38 @@ def _format_shard_id(ch_key: str, idx: int, total: int) -> str:
 
 def _norm_slide_lines_for_folding(text: str) -> List[str]:
     return [s for ln in (text or "").splitlines() if (s := re.sub(r"\s+", " ", ln).strip()) and not _RE_SLIDE_NUM_LINE.match(s)]
+
+
+def extract_chapter_outline_hints(raw_docs: Sequence[Dict[str, Any]], max_items: int = 24) -> List[str]:
+    hints: List[str] = []
+    seen: Set[str] = set()
+    multi = len(raw_docs) > 1
+    for doc in raw_docs:
+        slides = doc.get("slides") or []
+        fname = Path(str(doc.get("file") or "")).name or str(doc.get("file") or "")
+        norm_lines = [_norm_slide_lines_for_folding(sl.get("text") or "") for sl in slides]
+        for idx, sl in enumerate(slides):
+            lines = norm_lines[idx]
+            if not lines:
+                continue
+            title = lines[0]
+            is_hdr = bool(_RE_SECTION_HDR.match(title))
+            is_div = idx > 0 and _is_section_divider_slide(
+                lines, norm_lines[idx - 1], norm_lines[idx + 1] if idx + 1 < len(slides) else None
+            )
+            if not (is_hdr or is_div):
+                continue
+            heading = (title if is_hdr else " ".join(lines))[:60].strip()
+            norm_h = re.sub(r"\s+", " ", heading)
+            if not norm_h or norm_h in seen:
+                continue
+            seen.add(norm_h)
+            p_no = sl.get("page", idx + 1)
+            prefix = f"[{fname} P{p_no}]" if multi else f"[P{p_no}]"
+            hints.append(f"{prefix} {norm_h}")
+            if len(hints) >= max_items:
+                return hints
+    return hints
 
 
 def _slide_fig_signatures(slide: Dict[str, Any], workspace: Path) -> Set[str]:
@@ -595,8 +789,19 @@ def _slide_fig_signatures(slide: Dict[str, Any], workspace: Path) -> Set[str]:
     return sigs
 
 
-def build_compact_shard_text(shard_docs: List[Dict[str, Any]], workspace: Path) -> Tuple[str, int]:
+def build_compact_shard_text(
+    shard_docs: List[Dict[str, Any]],
+    workspace: Path,
+    shard_idx: int = 0,
+    shard_total: int = 1,
+    chapter_outline: Optional[Sequence[str]] = None,
+) -> Tuple[str, int]:
     out, anim_folded = [], 0
+    if shard_total > 1:
+        shard_pages = sum(int(d.get("pages", len(d.get("slides") or [])) or 0) for d in shard_docs)
+        out.append(f"!SHARD_SPAN: 第 {shard_idx + 1}/{shard_total} 片（共 {shard_pages} 页）")
+        if chapter_outline:
+            out.append(f"!CHAPTER_OUTLINE: {' | '.join(chapter_outline)}")
     for doc in shard_docs:
         pr = doc.get("page_range")
         out.append(f"=== {doc['file']} (P{pr[0]}-P{pr[1]} / 共{doc['source_pages_total']}页) ===" if (isinstance(pr, list) and len(pr) == 2 and doc.get("source_pages_total")) else f"=== {doc['file']} ({doc['pages']}页) ===")
@@ -886,7 +1091,7 @@ def _load_json_or(path: Path, default: Dict[str, Any]) -> Dict[str, Any]:
     except Exception: return default
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Preprocess course PPTX/PPT/PDF slides into curated figures, speaker notes, vector crops & compact shards (course ppt v6).")
+    parser = argparse.ArgumentParser(description="Preprocess course PPTX/PPT/PDF slides into curated figures, speaker notes, vector crops & compact shards (course ppt v6.5).")
     for flag, kw in (
         ("--workspace", {"default": "."}), ("--meta-dir", {"default": ""}), ("--assets-dir", {"default": ""}),
         ("--pattern", {"default": "*.pdf"}), ("--recursive", {"action": "store_true", "default": True}),
@@ -895,8 +1100,8 @@ def main() -> int:
         ("--prefer-pdf", {"action": "store_true"}), ("--chapters", {"default": ""}),
         ("--scale", {"type": float, "default": 2.0}), ("--assets-mode", {"choices": ("curated", "all"), "default": "curated"}),
         ("--anim-config", {"default": ""}), ("--review-grid", {"choices": ("auto", "2x2", "3x3"), "default": "auto"}),
-        ("--review-format", {"choices": ("jpg", "png"), "default": "jpg"}), ("--shard-max-pdfs", {"type": int, "default": 4}),
-        ("--shard-max-pages", {"type": int, "default": 60}), ("--force", {"action": "store_true"}),
+        ("--review-format", {"choices": ("jpg", "png"), "default": "jpg"}), ("--shard-max-pdfs", {"type": int, "default": 0}),
+        ("--shard-max-pages", {"type": int, "default": 156}), ("--force", {"action": "store_true"}),
         ("--strip-legacy-dir", {"default": ""}), ("--strip-only", {"action": "store_true"}),
     ): parser.add_argument(flag, **kw)
     args = parser.parse_args()
@@ -997,8 +1202,9 @@ def main() -> int:
                 ch_strips.append(rel_st); st_item = (sp, f"{rel_st} [ANIM STRIP]"); rev_all.append(st_item); strip_revs.append(st_item)
 
         shards, all_sheets, shard_entries = split_chapter_into_shards(raw_docs, max_pdfs=args.shard_max_pdfs, max_pages=args.shard_max_pages), [], []
+        ch_outline = extract_chapter_outline_hints(raw_docs) if len(shards) > 1 else []
         for si, sdocs in enumerate(shards):
-            sid, (stxt, afold) = _format_shard_id(ch_key, si, len(shards)), build_compact_shard_text(sdocs, workspace)
+            sid, (stxt, afold) = _format_shard_id(ch_key, si, len(shards)), build_compact_shard_text(sdocs, workspace, shard_idx=si, shard_total=len(shards), chapter_outline=ch_outline)
             spath = shards_dir / f"{sid}.txt"; spath.write_text(stxt, encoding="utf-8")
             srevs: List[Tuple[Path, str]] = []
             for d in sdocs:
@@ -1009,7 +1215,7 @@ def main() -> int:
             if si == len(shards) - 1: srevs.extend(strip_revs)
             sheets = make_review_sheets(srevs, review_dir, prefix=sid, grid=args.review_grid, img_format=args.review_format); all_sheets.extend(sheets)
             fb = [s.get("page") for d in sdocs for s in d.get("slides", []) if s.get("needs_visual_fallback")]
-            entry: Dict[str, Any] = {"shard_id": sid, "chapter_num": ch_num, "files": [d["file"] for d in sdocs], "source_types": sorted({str(d.get("source_type") or "pdf") for d in sdocs}), "pages": sum(int(d.get("pages", 0)) for d in sdocs), "figure_count": sum(len(s.get("extracted_figures") or []) for d in sdocs for s in d.get("slides", [])), "slides_with_notes": sum(1 for d in sdocs for s in d.get("slides", []) if str(s.get("speaker_notes") or "").strip()), "text_file": _rel_to_workspace(spath, workspace), "review_sheets": [_rel_to_workspace(s, workspace) for s in sheets], "anim_folded_pages": afold, "text_bytes": spath.stat().st_size}
+            entry: Dict[str, Any] = {"shard_id": sid, "chapter_num": ch_num, "files": [d["file"] for d in sdocs], "source_types": sorted({str(d.get("source_type") or "pdf") for d in sdocs}), "pages": sum(int(d.get("pages", 0)) for d in sdocs), "figure_count": sum(len(s.get("extracted_figures") or []) for d in sdocs for s in d.get("slides", [])), "slides_with_notes": sum(1 for d in sdocs for s in d.get("slides", []) if str(s.get("speaker_notes") or "").strip()), "text_file": _rel_to_workspace(spath, workspace), "review_sheets": [_rel_to_workspace(s, workspace) for s in sheets], "anim_folded_pages": afold, "text_lines": len(stxt.splitlines()), "text_bytes": spath.stat().st_size}
             if fb: entry["fallback_slides"] = fb
             if len(sdocs) == 1 and sdocs[0].get("page_range"): entry["page_range"] = sdocs[0]["page_range"]
             shard_entries.append(entry)
